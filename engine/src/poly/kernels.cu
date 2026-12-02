@@ -1412,10 +1412,15 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
         float pw = 0.0f;
+        if (at < n_expert) {
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
-        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        } else {
+            at = j % n_expert;
+            pw = 0.0f;
+        }
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
@@ -1435,6 +1440,19 @@ __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restr
     const size_t first = size_t(blockIdx.y) * n_used;
     float s = 0.0f;
     for (int k = 0; k < n_used; ++k) s += w[first + k] * x[(first + k) * n + i];
+    acc[size_t(blockIdx.y) * n + i] += s;
+}
+
+__global__ void moe_sum_hits_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                    const int32_t* __restrict__ ids, const void* const* __restrict__ table,
+                                    float* __restrict__ acc, int n, int n_used) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t first = size_t(blockIdx.y) * n_used;
+    float s = 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        if (table[ids[first + k]] != nullptr) s += w[first + k] * x[(first + k) * n + i];
+    }
     acc[size_t(blockIdx.y) * n + i] += s;
 }
 
@@ -3996,7 +4014,7 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
         for (int t = 0; t < rows && j < kBellJobs; ++t) {
             for (int u = 0; u < n_used && j < kBellJobs; ++u) {
                 const int k = t * n_used + u;
-                if (!slots[ids[k]] && u < skip_from) {
+                if (!slots[ids[k]] && u < skip_from && w[k] != 0.0f) {
                     bell->e[j] = ids[k];
                     bell->row[j] = t;
                     bell->w[j] = w[k];
@@ -4120,6 +4138,11 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
+}
+
+void moe_sum_hits(const float* x, const float* w, const int32_t* ids, const void* const* table, float* acc, int n,
+                  int n_used, int rows, void* stream) {
+    moe_sum_hits_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, ids, table, acc, n, n_used);
 }
 
 void add_bias(const float* b, float* acc, int n, int rows, void* stream) {

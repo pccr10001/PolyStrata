@@ -16,6 +16,10 @@
 
 #include "cpu_experts.hpp"
 #include "strata/poly/kernels.hpp"
+#if defined(STRATA_POLY_H100)
+#include "hibana_opt.hpp"
+#include "wgmma_moe_h100.hpp"
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -148,6 +152,14 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    int moe_cold_cap = 0;         ///< Hibana residency-aware cold-expert batch budget (--moe-budget N; 0 = exact)
+    int moe_guarantee = 2;        ///< Hibana top-G per-token guaranteed experts (--moe-guarantee G)
+    int relaxed_top_k = 0;        ///< Hibana relaxed speculative acceptance top-K (--relaxed-accept K:M; 0 = exact)
+    float relaxed_margin = 0.f;   ///< Hibana relaxed speculative acceptance logit margin M
+    bool shortlist_head = true;   ///< Hibana 2-bit shortlist draft head on H100 (--no-shortlist-head disables)
+    int draft_window = 0;         ///< Max block-draft window (--draft-window N; 0 = auto)
+    int prefill_keep_pct = 100;   ///< H100 active-expert prefill staging % of uncached experts (100 = 100% exact lossless)
+    int prefill_top = 0;          ///< H100 prefill active top-K experts per token (0 = full n_used, 100% exact lossless)
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -219,6 +231,12 @@ struct Stats {
     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
     double cpu_ms = 0, route_wait_ms = 0;
+    // H100 detailed decode profiler (populated when STRATA_H100_DECODE_PROF=1)
+    double prof_follow_ms = 0, prof_record_ms = 0, prof_bell_wait_ms = 0, prof_bell_cpu_ms = 0;
+    double prof_bell_post_ms = 0, prof_lm_head_ms = 0, prof_keep_ms = 0, prof_draft_ms = 0;
+    double prof_halves_ms = 0, prof_window_run_ms = 0;
+    int64_t prof_records = 0, prof_bell_rings = 0, prof_bell_jobs = 0, prof_bell_unique = 0;
+    int64_t prof_draft_calls = 0, prof_windows = 0, prof_halves_windows = 0, prof_whole_windows = 0;
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -331,9 +349,13 @@ public:
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read() {
+#if defined(STRATA_POLY_H100)
+        end_read_h100();
+#else
         if (stage_lent_) narrow_stage();
         if (carry_lent_) carry_give();
         if (prompt_lends_) lend_prompt();
+#endif
     }
 
     /// Whether the architecture reads pictures.
@@ -351,7 +373,10 @@ public:
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
     int max_window() const { return opt_.window; }
+    int draft_window() const { return opt_.draft_window; }
+    bool spreads_snaps() const { return next_ ? next_->spreads_snaps() : snaps_spread(); }
     void window(const int32_t* tokens, int t);
+    bool relaxed_accepted(int i) const;
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
     /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
@@ -520,6 +545,8 @@ protected:
     virtual bool scratch_layouts() const { return false; }
     /// The widest input lin() gets, beside the model's width and the FFNs'.
     virtual int widest() const = 0;
+    /// Max activation columns per token for BF16 Tensor-Core GEMM (grouped MLA projections can exceed widest()).
+    virtual size_t bf16_act_cols() const { return (size_t) std::max(n_embd_, widest()); }
     /// The copies of a token's embedding a layer's input starts from.
     virtual int streams() const = 0;
     /// Clear any per-call state before run(), step(), or read_groups() starts (or unwinds).
@@ -745,7 +772,7 @@ protected:
     void moe_router(const Layer& L, int n);
     bool moe(Layer& L, int il, int n, const std::function<void()>* first = nullptr);
     bool card_moe(int n);
-    bool moe_card(Layer& L, int il, int n);
+    bool moe_card(Layer& L, int il, int n, bool with_shared = false);
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;
@@ -791,7 +818,7 @@ protected:
     /// experts the next long read takes from the cache again (widen_stage(), take_prompt()), which then go with no copy
     /// back from the card: given back, the copies held every 4,833-token read of Qwen3.6 UD-Q3_K_M on a 4090 2-3%
     /// under the default's.
-    bool refills_mirror() const { return opt_.lock_experts; }
+    bool refills_mirror() const { return opt_.lock_experts || full_mirror_; }
     void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again
     void mirror_keep(int il, int e, const uint8_t* vram);   ///< the expert leaves the card: its slot copied back
     GatherPiece* gather_slot();
@@ -1047,8 +1074,50 @@ protected:
     float* h_res_ = nullptr;  ///< h_res_rows_ tokens' rows, pinned: as many as the longest read so far that needed it
     int h_res_rows_ = 0;
     void* rs_ = nullptr;      ///< the stream of those copies
-    void* ev_in_[2] = {};     ///< marks a call's rows in each half of r_
-    void* ev_out_[2] = {};    ///< marks the card done with a call in each half
+    void *ev_in_[2] = {};     ///< marks a call's rows in each half of r_
+    void *ev_out_[2] = {};    ///< marks the card done with a call in each half
+    void* pp_wait_ev_ = nullptr;   ///< H100 ping-pong stage prefetch ready event waited before reading stage_
+    bool pp_active_ = false;       ///< inside read() with H100 ping-pong staging active
+    bool pp_cpu_active_ = false;   ///< H100 ping-pong dual-bus prefill: cold uncached experts offloaded to AVX2 CPU
+    bool pin_draft_ = false;       ///< H100 80GB: keep MTP draft block (n_layer_) experts resident in HBM3
+    bool full_mirror_ = false;     ///< H100 high-RAM: 100% of routed experts permanently mirrored (0 D2H eviction stalls)
+    uint8_t* d_pf_mask_ = nullptr; ///< device active-expert mask [n_expert_] during budgeted H100 prefill
+    uint8_t* h_pf_mask_ = nullptr; ///< pinned host active-expert mask [n_expert_]
+    bool pf_mask_active_ = false;  ///< true when read() is running with prefill_keep_pct < 100
+#if defined(STRATA_POLY_H100)
+    struct PfLayerProf {
+        bool on = false;
+        bool active = false;
+        int il = -1;
+        void* ev0 = nullptr;
+        void* ev1 = nullptr;
+        double hc_attn_ms = 0.0;
+        double attn_proj_ms = 0.0;
+        double attn_store_ms = 0.0;
+        double attn_idx_q_ms = 0.0;
+        double attn_idx_sc_ms = 0.0;
+        double attn_idx_sel_ms = 0.0;
+        double attn_core_ms = 0.0;
+        double attn_out_ms = 0.0;
+        double hc_ffn_ms = 0.0;
+        double router_sh_ms = 0.0;
+        double host_sort_ms = 0.0;
+        double moe_cached_ms = 0.0;
+        double pp_wait_ms = 0.0;
+        double moe_staged_ms = 0.0;
+        double tail_ms = 0.0;
+        void reset(int layer) {
+            il = layer;
+            active = on && (layer == 3 || layer == 4 || layer == 11 || layer == 35 || layer == 44);
+            hc_attn_ms = attn_proj_ms = attn_store_ms = attn_idx_q_ms = attn_idx_sc_ms = attn_idx_sel_ms = 0.0;
+            attn_core_ms = attn_out_ms = hc_ffn_ms = router_sh_ms = host_sort_ms = 0.0;
+            moe_cached_ms = pp_wait_ms = moe_staged_ms = tail_ms = 0.0;
+        }
+    };
+    PfLayerProf pf_lp_;
+    void pf_lp_start();
+    void pf_lp_mark(double& acc);
+#endif
     float rms_eps_ = 0;
     bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
     /// above 0: the routed experts' activation is SiTU, beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)
@@ -1093,6 +1162,7 @@ protected:
     size_t pg_ = 0;              ///< the pool's handle size
     std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped
     int device_ = 0;
+    int sm_major_ = 0;           ///< CUDA compute capability major (9+ on Hopper H100)
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
@@ -1118,6 +1188,9 @@ protected:
         std::map<std::vector<int>, void*> passes;
         void* tail = nullptr;
         void* tail_picks = nullptr;
+#if defined(STRATA_POLY_H100)
+        void* draft_graphs[4] = {};
+#endif
         // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
         // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
         // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
@@ -1196,12 +1269,15 @@ protected:
 
     // device scratch: a layer's input streams, one stream, the normed input, the attention's and the FFN's output
     float *r_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *ao_ = nullptr, *fo_ = nullptr;
-    float* wf_ = nullptr;      ///< the largest BF16 matrix as floats: lin() multiplies a prompt batch by cuBLAS
+    float* wf_ = nullptr;      ///< the largest BF16 matrix as floats (or BF16 activations for gemm_bf16_tc)
+    size_t wf_floats_ = 0;     ///< floats in wf_
+    size_t scratch_hot_bytes_ = 0;   ///< bytes of scratch_few_ (or scratch_) eligible for H100 persisting L2 window
     size_t bf16_max_ = 0;      ///< that matrix's values
     std::vector<Dev> mats_;    ///< the quantized matrices upload() put in VRAM, lin()'s (alloc() makes room for them)
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *d_ = nullptr, *rl_ = nullptr,
           *logits_ = nullptr;
     void *xq_ = nullptr, *q8_ = nullptr;
+    bool xq_stale_ = false;
 
     // pinned host buffers
     float *h_r_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;
@@ -1213,12 +1289,40 @@ protected:
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    size_t gu_bytes_ = 0, mqx_bytes_ = 0;                   ///< capacities of gu_ and mqx_ (reused by H100 BF16 dense TC)
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned
     int32_t* d_ids_ = nullptr;                    ///< a batch's experts and weights when it routes on the card
     float* d_wts_ = nullptr;
     void* d_grp_ = nullptr;                       ///< GPU expert dedup table for multi-token moe_card()
+    bool draft_shortlist_ran_ = false;            ///< draft_step() already wrote h_guess_ via shortlist_head_
+    bool relaxed_valid_ = false;                  ///< h_relaxed_accept_ holds window()'s relaxed acceptance flags
+#if defined(STRATA_POLY_H100)
+    void* d_miss_grp_ = nullptr;                  ///< GPU cold-miss dedup table for split card_far_ overlap
+    void* ev_far_plan_ = nullptr;                 ///< plan-ready event for far_overlap_launch()
+    void* ev_far_done_ = nullptr;                 ///< pull-done event for far_overlap_join()
+    void* d_likeliest_scratch_ = nullptr;         ///< Split-V scratch for hibana::likeliest_h100()
+    void* d_relaxed_scratch_ = nullptr;           ///< Split-V scratch for hibana::relaxed_rank_h100()
+    int32_t* d_relaxed_draft_ = nullptr;          ///< window()'s drafted tokens on device
+    int32_t* d_relaxed_above_ = nullptr;
+    float* d_relaxed_gap_ = nullptr;
+    uint8_t* d_relaxed_accept_ = nullptr;
+    uint8_t* h_relaxed_accept_ = nullptr;
+    hibana::ShortlistHead2Bit shortlist_head_;
+    void* draft_graphs_[4] = {};                  ///< CUDA graphs for draft_step() ({i==0,i>0} x {dense,sparse})
+    int32_t* h_use_pin_ = nullptr;                ///< pinned host staging for d_use_ D2H (never syncs swap_st_!)
+    size_t h_use_pin_cap_ = 0;
+    void** h_slots_pin_ = nullptr;                ///< pinned host staging for async d_slots_/d_zslots_/d_far_ H2D
+    void** h_zslots_pin_ = nullptr;
+    void** h_far_pin_ = nullptr;
+    size_t h_slots_pin_cap_ = 0;
+    void* ev_slots_pin_ = nullptr;                ///< guards host overwrite of h_slots_pin_/h_zslots_pin_/h_far_pin_
+    void kick_refill();
+    void ck_end_read_sync();
+    void end_read_h100();
+    bool can_dense_bf16(const Dev& w, const float* x, float* y, int n) const;
+#endif
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
     float* h_wts_ = nullptr;                      ///< pinned: their weights, for step()'s and window()'s rows (bells())
     /// While moe() takes several rows: their picks from the card (h_ids_, h_wts_), as a token alone routes there

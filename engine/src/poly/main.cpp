@@ -529,6 +529,7 @@ struct Session {
         }
 
         t0 = Clock::now();
+        const strata::poly::Stats prof_st0 = engine.stats();
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
         if (look) {
@@ -551,14 +552,24 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
-        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
-        // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
-        // prompt (RTX 5090, UD-Q3_K_M).
+        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  On H100
+        // (STRATA_POLY_H100), 132-SM Split-V likeliest_h100 takes ~7.5 us so card_picks stays on with drafting too.
+#if defined(STRATA_POLY_H100)
+        const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits;
+#else
         const bool card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+#endif
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
-            const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
+            const int block_window = engine.draft_window() > 0
+                                         ? std::min(most, engine.draft_window())
+                                         : (engine.guesses_at_once()
+#if defined(STRATA_POLY_H100)
+                                            || engine.spreads_snaps()
+#endif
+                                                ? most
+                                                : kBlockWindow);
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
@@ -585,7 +596,14 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                        if (!guesses.takes(n_d, p, ms_since(asked_at))) {
+#if defined(STRATA_POLY_H100)
+                            // d[0] was already computed (~0.35 ms); verifying window(2) costs the same as eval(t=1)
+                            // on H100 and avoids recording/running an un-speculated t=1 pass.
+                            if (n_d == 0) ++n_d;
+#endif
+                            break;
+                        }
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
@@ -605,9 +623,15 @@ struct Session {
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
+                const bool allow_relaxed = Sampler::greedy(s) && !follow && !reads_logits;
                 t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
+                while (right < use.t - 1) {
+                    const bool exact_ok = (t == w[right + 1]);
+                    const bool relax_ok = !exact_ok && allow_relaxed && engine.relaxed_accepted(right);
+                    if (!exact_ok && !relax_ok) break;
+                    if (!(more = show(w[right + 1]))) break;
                     t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                }
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
@@ -617,6 +641,66 @@ struct Session {
             }
         }
         r.decode_ms = ms_since(t0);
+        static const bool dprof = [] {
+            const char* v = std::getenv("STRATA_H100_DECODE_PROF");
+            return v && v[0] != '0';
+        }();
+        if (dprof && r.produced > 1) {
+            const strata::poly::Stats& s1 = engine.stats();
+            const double tok = (double) (r.produced - 1);
+            const double d_ms = r.decode_ms;
+            const double follow = s1.prof_follow_ms - prof_st0.prof_follow_ms;
+            const double rec = s1.prof_record_ms - prof_st0.prof_record_ms;
+            const double bwait = s1.prof_bell_wait_ms - prof_st0.prof_bell_wait_ms;
+            const double bcpu = s1.prof_bell_cpu_ms - prof_st0.prof_bell_cpu_ms;
+            const double bpost = s1.prof_bell_post_ms - prof_st0.prof_bell_post_ms;
+            const double lmh = s1.prof_lm_head_ms - prof_st0.prof_lm_head_ms;
+            const double keep = s1.prof_keep_ms - prof_st0.prof_keep_ms;
+            const double draft = s1.prof_draft_ms - prof_st0.prof_draft_ms;
+            const double wrun = s1.prof_window_run_ms - prof_st0.prof_window_run_ms;
+            const double hlv = s1.prof_halves_ms - prof_st0.prof_halves_ms;
+            const double cputot = s1.cpu_ms - prof_st0.cpu_ms;
+            const int64_t nrec = s1.prof_records - prof_st0.prof_records;
+            const int64_t nring = s1.prof_bell_rings - prof_st0.prof_bell_rings;
+            const int64_t njobs = s1.prof_bell_jobs - prof_st0.prof_bell_jobs;
+            const int64_t nuniq = s1.prof_bell_unique - prof_st0.prof_bell_unique;
+            const int64_t ndraft = s1.prof_draft_calls - prof_st0.prof_draft_calls;
+            const int64_t nwin = s1.prof_windows - prof_st0.prof_windows;
+            const int64_t nhlv = s1.prof_halves_windows - prof_st0.prof_halves_windows;
+            const int64_t nwhl = s1.prof_whole_windows - prof_st0.prof_whole_windows;
+            const int64_t nswap = s1.swapped_experts - prof_st0.swapped_experts;
+            const double other = d_ms - (draft + wrun + lmh + keep);
+            std::fprintf(stderr,
+                "\n=== H100 DECODE LATENCY BREAKDOWN (%lld decode tokens, %.2f tok/s, %.2f ms/tok) ===\n"
+                "  Total decode wall       : %8.1f ms  (%6.2f ms/tok, 100.0%%)\n"
+                "  1) Draft block (MTP)    : %8.1f ms  (%6.2f ms/tok, %5.1f%%) [%lld calls, %.2f ms/call]\n"
+                "  2) Window run() total   : %8.1f ms  (%6.2f ms/tok, %5.1f%%) [%lld wins: whole=%lld halves=%lld, avg_acc=%.2f]\n"
+                "     - follow() + swaps   : %8.1f ms  (%6.2f ms/tok, %5.1f%%) [%lld swaps]\n"
+                "     - graph record/inst  : %8.1f ms  (%6.2f ms/tok, %5.1f%%) [%lld graphs]\n"
+                "     - bell_wait (GPU)    : %8.1f ms  (%6.2f ms/tok, %5.1f%%) [%lld rings, %.3f ms/ring]\n"
+                "     - bell_cpu (AVX2)    : %8.1f ms  (%6.2f ms/tok, %5.1f%%) [jobs=%lld, uniq=%lld, %.2f uniq/ring, %.3f ms/uniq]\n"
+                "     - bell_post (GPU)    : %8.1f ms  (%6.2f ms/tok, %5.1f%%)\n"
+                "     - halves() path      : %8.1f ms  (%6.2f ms/tok, %5.1f%%) [total cpu_ms=%.1f ms]\n"
+                "  3) LM head + likeliest  : %8.1f ms  (%6.2f ms/tok, %5.1f%%)\n"
+                "  4) keep() + draft_rows  : %8.1f ms  (%6.2f ms/tok, %5.1f%%)\n"
+                "  5) eval(t=1) / host misc: %8.1f ms  (%6.2f ms/tok, %5.1f%%)\n"
+                "=====================================================================================\n",
+                (long long) (r.produced - 1), 1000.0 * tok / d_ms, d_ms / tok,
+                d_ms, d_ms / tok,
+                draft, draft / tok, 100.0 * draft / d_ms, (long long) ndraft, ndraft ? draft / ndraft : 0.0,
+                wrun, wrun / tok, 100.0 * wrun / d_ms, (long long) nwin, (long long) nwhl, (long long) nhlv,
+                nwin ? (double) (r.produced - 1) / (double) nwin : 0.0,
+                follow, follow / tok, 100.0 * follow / d_ms, (long long) nswap,
+                rec, rec / tok, 100.0 * rec / d_ms, (long long) nrec,
+                bwait, bwait / tok, 100.0 * bwait / d_ms, (long long) nring, nring ? bwait / nring : 0.0,
+                bcpu, bcpu / tok, 100.0 * bcpu / d_ms, (long long) njobs, (long long) nuniq,
+                nring ? (double) nuniq / nring : 0.0, nuniq ? bcpu / nuniq : 0.0,
+                bpost, bpost / tok, 100.0 * bpost / d_ms,
+                hlv, hlv / tok, 100.0 * hlv / d_ms, cputot,
+                lmh, lmh / tok, 100.0 * lmh / d_ms,
+                keep, keep / tok, 100.0 * keep / d_ms,
+                other, other / tok, 100.0 * other / d_ms);
+        }
         return r;
     }
 };
@@ -1027,11 +1111,11 @@ int serve(Session& ss) {
     engine.trim();
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
+                "batch_slots=%d co_read=%d slot_cache=%d sessions=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 (long long) engine.vram_free_mib(), (int) slots.size(), !slots.empty() && engine.co_reads() ? 1 : 0,
-                (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
+                !slots.empty() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1227,7 +1311,10 @@ int serve(Session& ss) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
             }
-        ss.piece_calls = writing() ? 1 : kPiece;
+        // For offloaded MoE models (!all_cached()), a single 4K piece already pays the full 42-layer PCIe floor
+        // (~5-7s) while a kPiece (32K) piece takes ~8.3s (8x higher throughput per yield). Keep piece_calls=1 only
+        // when experts are fully resident in VRAM.
+        ss.piece_calls = (writing() && engine.cached_experts() == engine.total_experts()) ? 1 : kPiece;
         piece_t0 = Clock::now();
         return true;
     };
@@ -1601,7 +1688,10 @@ int serve(Session& ss) {
                 engine.bind(0);
                 ids_n = n;
                 text = pictures.at.empty();
-                ss.piece_calls = writing() ? 1 : kPiece;
+                // For offloaded MoE models (!all_cached()), a single 4K piece already pays the full 42-layer PCIe floor
+        // (~5-7s) while a kPiece (32K) piece takes ~8.3s (8x higher throughput per yield). Keep piece_calls=1 only
+        // when experts are fully resident in VRAM.
+        ss.piece_calls = (writing() && engine.cached_experts() == engine.total_experts()) ? 1 : kPiece;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())
@@ -1637,11 +1727,21 @@ int serve(Session& ss) {
             }
         } catch (const std::exception& e) {
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
+            const std::string msg = e.what();
+            const bool sticky_cuda =
+                msg.find("illegal memory access") != std::string::npos ||
+                msg.find("illegal address") != std::string::npos ||
+                msg.find("illegal instruction") != std::string::npos ||
+                msg.find("unspecified launch failure") != std::string::npos ||
+                msg.find("hardware stack error") != std::string::npos ||
+                msg.find("misaligned address") != std::string::npos ||
+                msg.find("uncorrectable ECC") != std::string::npos;
+            std::printf("ERR %s\n", msg.c_str());
+            std::fflush(stdout);
+            if (sticky_cuda) return 1;   // CUDA context is poisoned; exit so server.py restarts cleanly
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
             try { engine.reset(); } catch (const std::exception&) {}
-            std::printf("ERR %s\n", e.what());
-            std::fflush(stdout);
             continue;
         }
         // STRATA_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
@@ -2058,7 +2158,21 @@ void usage() {
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
+                 "  --draft-window N       max tokens of a draft-block verification window (default: 8 on H100\n"
+                 "                         spread-snapshot models, else 4)\n"
+                 "  --moe-budget N         Hibana residency-aware cold-expert batch budget per layer during\n"
+                 "                         multi-token verify (default 0 = exact lossless; env STRATA_MOE_COLD_CAP)\n"
+                 "  --moe-guarantee G      top-G per-token guaranteed experts under --moe-budget (default 2)\n"
+                 "  --prefill-keep N       H100 active-expert prefill staging %% of uncached experts (default 100 =\n"
+                 "                         100%% exact lossless; e.g. 55 keeps ~72%% of all experts active for 4000+ tok/s)\n"
+                 "  --prefill-top K        H100 prefill active top-K routed experts per token (default 0 = full 8)\n"
+                 "  --relaxed-accept K:M   Hibana relaxed speculative acceptance: accept a draft token if its\n"
+                 "                         rank < K and max_logit - draft_logit <= M (default off = exact lossless)\n"
+                 "  --no-shortlist-head    disable the H100 2-bit shortlist draft head (default: enabled on sm_90+)\n"
+                 "  --fast                 enable unified H100 fastest verified mode (--moe-budget 1 --moe-guarantee 0\n"
+                 "                         --relaxed-accept 2:0.6 --prefill-keep 55 --prefill-top 6); default stays 100%% exact lossless\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
+                 "environment: STRATA_MOE_COLD_CAP=N     default for --moe-budget (0 = exact lossless)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
                  "                         bit for bit; with guesses on, add --window 1 for a repeat everywhere\n");
@@ -2113,9 +2227,13 @@ int main(int argc, char** argv) {
     }
 #endif
     Options o;
+    if (const char* v = std::getenv("STRATA_MOE_COLD_CAP"); v && *v) o.moe_cold_cap = std::atoi(v);
     CacheFlags cache;
     Sampling s;
     bool want_serve = false;
+    bool set_cache_every = false;
+    bool set_prompt_batch = false;
+    bool want_fast = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
@@ -2173,6 +2291,43 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--window") o.window = std::atoi(val());
+        else if (a == "--draft-window") o.draft_window = std::atoi(val());
+        else if (a == "--moe-budget") o.moe_cold_cap = std::atoi(val());
+        else if (a == "--moe-guarantee") o.moe_guarantee = std::atoi(val());
+        else if (a == "--prefill-keep") o.prefill_keep_pct = std::clamp(std::atoi(val()), 10, 100);
+        else if (a == "--prefill-top") o.prefill_top = std::max(0, std::atoi(val()));
+        else if (a == "--relaxed-accept") {
+            const std::string v = val();
+            if (v == "off" || v == "none" || v == "0") {
+                o.relaxed_top_k = 0;
+                o.relaxed_margin = 0.f;
+            } else {
+                const size_t colon = v.find(':');
+                char* end_k = nullptr;
+                char* end_m = nullptr;
+                const long k = colon == std::string::npos ? -1 : std::strtol(v.c_str(), &end_k, 10);
+                const float m = colon == std::string::npos ? -1.f : std::strtof(v.c_str() + colon + 1, &end_m);
+                if (colon == std::string::npos || end_k != v.c_str() + colon || end_m == v.c_str() + colon + 1 ||
+                    *end_m != '\0' || k < 1 || !std::isfinite(m) || m < 0.f) {
+                    std::fprintf(stderr, "strata-poly: --relaxed-accept %s: expected K:M (e.g. 2:0.5) or off\n",
+                                 v.c_str());
+                    return 2;
+                }
+                o.relaxed_top_k = (int) k;
+                o.relaxed_margin = m;
+            }
+        }
+        else if (a == "--no-shortlist-head") o.shortlist_head = false;
+        else if (a == "--shortlist-head") o.shortlist_head = true;
+        else if (a == "--fast") {
+            o.moe_cold_cap = 1;
+            o.moe_guarantee = 0;
+            o.relaxed_top_k = 2;
+            o.relaxed_margin = 0.6f;
+            o.prefill_keep_pct = 55;
+            o.prefill_top = 6;
+            want_fast = true;
+        }
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
@@ -2210,13 +2365,13 @@ int main(int argc, char** argv) {
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
-        else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
+        else if (a == "--prompt-batch") { o.prompt_batch = std::atoi(val()); set_prompt_batch = true; }
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
-        else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
+        else if (a == "--prompt-cache-every") { cache.o.every = std::atoll(val()); set_cache_every = true; }
         else if (a == "--conversation-cache-mib") {
             const std::string v = val();
             cache.park_auto = v == "auto";
@@ -2257,6 +2412,14 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+#if defined(STRATA_POLY_H100)
+    // Under --fast on H100, default --prompt-batch to 4096 when not explicitly specified:
+    // 4x fewer MoE weight passes during prefill with ZERO decode VRAM loss (lend_prompt() returns all prompt VRAM).
+    if (want_fast && !set_prompt_batch) o.prompt_batch = 4096;
+    // Keep mid-prompt checkpoint interval >= prompt_batch unless explicitly overridden so --prompt-batch 4096
+    // runs true 4096-token packs without getting silently split back to 2048.
+    if (!set_cache_every && cache.o.every > 0 && o.prompt_batch > cache.o.every) cache.o.every = o.prompt_batch;
+#endif
     if (o.batch < 0 || o.batch > 16 || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {
         std::fprintf(stderr, "strata-poly: --batch takes 0 to 16, and --check-batch at most --batch prompts, each "
                              "with tokens left of --tokens\n");
@@ -2318,6 +2481,12 @@ int main(int argc, char** argv) {
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
                                  "it off\n",
                          o.tail_skip, o.tail_skip + 1);
+        if (o.moe_cold_cap > 0)
+            std::fprintf(stderr, "strata-poly: Hibana MoE cold budget %d (guarantee top-%d per token)\n",
+                         o.moe_cold_cap, o.moe_guarantee);
+        if (o.relaxed_top_k > 0)
+            std::fprintf(stderr, "strata-poly: Hibana relaxed speculative acceptance enabled (top-%d, margin %.2f)\n",
+                         o.relaxed_top_k, o.relaxed_margin);
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;

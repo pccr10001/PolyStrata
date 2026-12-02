@@ -55,6 +55,20 @@ void native_add_rms_norm_q8_1(float* x, const float* add, const float* w, float*
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 
+// Fused clamped SwiGLU + Q8_1 quantization in one launch (zero FP32 intermediate round-trip):
+//   g = (limit > 0) ? min(gate[i], limit) : gate[i];
+//   u = (limit > 0) ? clamp(up[i], -limit, limit) : up[i];
+//   x_q8_1 = quantize_q8_1(g / (1 + exp(-g)) * u)
+// Supports 1 <= ncols <= 64 contiguous rows of n_in elements (n_in a multiple of 32).
+void native_swiglu_clamp_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
+                                       int n_in, int ncols, float limit, void* stream);
+
+// Fused clamped SwiGLU + Q8_1 quantization for `rows` interleaved [gate | up] rows (row r has
+// gate at gate_up + r * 2 * n_in and up at gate_up + r * 2 * n_in + n_in), as produced by routed
+// MoE gate_up projections. Supports rows >= 1 (n_in a multiple of 32).
+void native_swiglu_clamp_rows_quantize_q8_1(const float* gate_up, void* x_q8_1,
+                                            int n_in, int rows, float limit, void* stream);
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 

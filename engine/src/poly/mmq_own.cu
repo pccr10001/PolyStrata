@@ -442,6 +442,16 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         return nvfp4_x2_mul(w, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
                             from);
 #endif
+    if (int8_rows(ggml_type, w_cols)) {   // straight to dst's rows; bounds == nullptr handled in registers with zero H2D copy
+        if (!bounds && n != 1)
+            throw std::runtime_error("strata-poly prompt product: several matrices need their bounds");
+        if (!kernels::gemm_iq_i8_grouped(ggml_type, w, stride, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n,
+                                         (int) max_rows, ids, dst, ld_dst, stream, from))
+            throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
+                                     std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
+                                     std::to_string(w_cols) + "]");
+        return;
+    }
     Ctx& c = *(Ctx*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     const int32_t* host_bounds = c.bounds_host;   // the BLAS path's, on the host
@@ -458,14 +468,6 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
             host_bounds = (const int32_t*) ((const char*) mirror_host_ + (d - lo));
         else
             host_bounds = nullptr;
-    }
-    if (int8_rows(ggml_type, w_cols)) {   // straight to dst's rows
-        if (!kernels::gemm_iq_i8_grouped(ggml_type, w, stride, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n,
-                                         (int) max_rows, ids, dst, ld_dst, stream, from))
-            throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
-                                     std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
-                                     std::to_string(w_cols) + "]");
-        return;
     }
     if (from) throw std::logic_error("strata-poly prompt product: rows by index need the int8 kernel");
     // straight into dst where row i is row i (finish_rows then works in place); else by way of a buffer of this path's own

@@ -13,6 +13,10 @@
 #include <mutex>
 #include <numeric>
 #include <utility>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 namespace strata::poly {
 namespace {
@@ -22,8 +26,8 @@ namespace {
 constexpr int kRowsPerTask = 32;
 constexpr int kRowsStep = 4;   // a gate and up task's rows are a multiple of this, from it up to kRowsPerTask
 constexpr int kRowsPerDownTask = 16;
-constexpr int kRowsOnCaller = 4;   // up to this many rows' activations are quantized by the caller's thread
-constexpr int kSpinsBeforeSleep = 20000;   // about a millisecond of pause instructions
+constexpr int kRowsOnCaller = 8;   // up to this many rows' activations are quantized by the caller's thread
+constexpr int kSpinsBeforeSleep = 200000;   // stay warm across decode windows (~4-6 ms, avoids futex wake jitter)
 
 namespace Q = strata::quant;
 
@@ -135,7 +139,33 @@ CpuDotX4 cpu_dot_x4(int type) {
 }
 
 Workers::Workers(int threads) : busy_((size_t) std::max(threads - 1, 0)) {
+#if defined(__linux__)
+    static const bool pin_cores = [] {
+        const char* v = std::getenv("STRATA_CPU_PIN_CORES");
+        return !v || v[0] != '0';
+    }();
+    // On EPYC 7R13 (8 physical cores = CPUs 0..7, SMT siblings = CPUs 8..15), pin 1 thread per physical core
+    // when threads <= 8 so each thread gets exclusive L1d/L2 and zero SMT contention or OS migration!
+    if (pin_cores && threads >= 2 && threads <= 8) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(0, &set);
+        (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+    for (int i = 1; i < threads; ++i) {
+        th_.emplace_back([this, i, threads, pin = pin_cores] {
+            if (pin && threads <= 8) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(i, &set);
+                (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+            }
+            loop(i - 1);
+        });
+    }
+#else
     for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { loop(i - 1); });
+#endif
 }
 
 Workers::~Workers() {
@@ -297,10 +327,274 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
+// Specialized zero-overhead single-launch CPU MoE path for GLM-5.3-Flash on EPYC 7R13 (8C/16T AVX2):
+//   - Hardcoded n_embd=4096, n_ff=2048, SwiGLU clamp, Q4_K/Q5_K/Q6_K (keeps Q5_K & Q6_K full speed!).
+//   - Single Workers::run(T) per layer with in-place spin barrier (eliminates 1 full barrier + ~300 atomics/layer).
+//   - Phase 1: 256-row superblocks (when n_run >= 2) stream gate then up contiguously and quantize Q8_K hot in L1d
+//              (zero h[] DRAM/L3 traffic!); 128-row split when n_run == 1 so all 16 threads stay saturated.
+//   - Phase 2: Outer loop over expert u, inner loop over 256 contiguous down rows into L1d acc[8][256]
+//              (eliminates jumping across 5.5 MiB expert matrices every 4 rows!).
+void cpu_experts_glm5(Workers& workers, const CpuExpert* experts, int n, int rows,
+                      int gu_type, int d_type, const float* x, float limit, float* out) {
+    constexpr int kEmbd = 4096;
+    constexpr int kFf = 2048;
+    constexpr int kSb = 256;          // Q8_K superblock size
+    constexpr int kNSb = kFf / kSb;   // 8 superblocks per expert
+    constexpr int kMaxJobs = 64;
+    constexpr int kMaxRows = 8;
+    constexpr int kStrip = 256;
+
+    static const Rows r_q4k = rows_of((int) Q::Type::Q4_K);
+    static const Rows r_q5k = rows_of((int) Q::Type::Q5_K);
+    static const Rows r_q6k = rows_of((int) Q::Type::Q6_K);
+    static const Rows r_q80 = rows_of((int) Q::Type::Q8_0);
+    const Rows& tg = (gu_type == (int) Q::Type::Q4_K) ? r_q4k
+                   : (gu_type == (int) Q::Type::Q5_K) ? r_q5k
+                                                      : r_q6k;
+    const Rows& td = (d_type == (int) Q::Type::Q5_K) ? r_q5k
+                   : (d_type == (int) Q::Type::Q6_K) ? r_q6k
+                   : (d_type == (int) Q::Type::Q8_0) ? r_q80
+                                                     : r_q4k;
+    const size_t gu_row = Q::row_bytes(gu_type, kEmbd);
+    const size_t d_row = Q::row_bytes(d_type, kFf);
+    const size_t a_bytes = tg.row(kEmbd);     // 16 * 292 = 4672 B
+    const size_t h_bytes = td.row(kFf);       // Q8_K: 8 * 292 = 2336 B; Q8_0: 64 * 34 = 2176 B
+    const size_t sb_bytes = td.row(kSb);      // Q8_K: 292 B; Q8_0: 8 * 34 = 272 B
+
+    // Thread-local persistent aligned buffers (zero heap malloc/free per call).
+    alignas(64) static thread_local uint8_t act_buf[kMaxRows * 4672];
+    alignas(64) static thread_local uint8_t hq_buf[kMaxJobs * 2336];
+    alignas(64) static thread_local float h_single[kMaxRows * kFf];
+
+    // Group jobs by unique expert gate pointer in O(n) without heap sort.
+    // Cap each run at kUses (8) so duplicate expert slots can never overflow fixed stack arrays.
+    int by[kMaxJobs];
+    int run[kMaxJobs + 1];
+    int n_run = 0;
+    {
+        uint8_t used[kMaxJobs] = {};
+        int pos = 0;
+        for (int i = 0; i < n; ++i) {
+            if (used[i]) continue;
+            run[n_run++] = pos;
+            const uint8_t* gptr = experts[i].gate;
+            int cnt = 0;
+            for (int j = i; j < n && cnt < kUses; ++j) {
+                if (!used[j] && experts[j].gate == gptr) {
+                    used[j] = 1;
+                    by[pos++] = j;
+                    ++cnt;
+                }
+            }
+        }
+        run[n_run] = pos;
+    }
+
+    // Caller quantizes up to 8 input rows directly (avoids a whole 16-thread wake/sync round).
+    const ActFn act_from = tg.act;
+    const ActFn hq_from = td.act;
+    uint8_t* const actp = act_buf;
+    uint8_t* const hqp = hq_buf;
+    for (int t = 0; t < rows; ++t) {
+        act_from(x + (size_t) t * kEmbd, actp + (size_t) t * a_bytes, kEmbd);
+    }
+
+    const int T = (in_task || workers.threads() <= 1) ? 1 : workers.threads();
+    std::atomic<int> sb_next{0};
+    std::atomic<int> arrived1{0};
+    std::atomic<int> arrived2{0};
+    const int total_sb = n_run * kNSb;
+
+    const auto worker_fn = [&](int tid) {
+        // ---- Phase 1: Gate + Up + SwiGLU Clamp + Q8_K quantize ----
+        if (T == kNSb) {
+            // 8 physical cores == 8 Q8_K superblocks of 256 rows (2048/256):
+            // 100% static 1:1 core-to-superblock assignment across ALL n_run >= 1!
+            // ZERO atomics, ZERO h_single buffer, ZERO second barrier, 100% identical workload per core!
+            alignas(64) float gbuf[kSb][kUses];
+            alignas(64) float ubuf[kSb][kUses];
+            alignas(64) float h256[kSb];
+            const int sb = tid;
+            const int r0 = sb * kSb;
+            for (int u = 0; u < n_run; ++u) {
+                const int i0 = run[u], i1 = run[u + 1];
+                const int m = i1 - i0;
+                const CpuExpert& e = experts[by[i0]];
+                const void* as[kUses];
+                for (int k = 0; k < m; ++k) {
+                    as[k] = actp + (size_t) experts[by[i0 + k]].row * a_bytes;
+                }
+                const uint8_t* gp = e.gate + (size_t) r0 * gu_row;
+                for (int r = 0; r < kSb; r += 4) {
+                    products(tg, kEmbd, 4, m, &gbuf[r], gp + (size_t) r * gu_row, gu_row, as);
+                }
+                const uint8_t* up = e.up + (size_t) r0 * gu_row;
+                for (int r = 0; r < kSb; r += 4) {
+                    products(tg, kEmbd, 4, m, &ubuf[r], up + (size_t) r * gu_row, gu_row, as);
+                }
+                const float gs = e.gate_scale, us = e.up_scale;
+                for (int k = 0; k < m; ++k) {
+                    for (int r = 0; r < kSb; ++r) {
+                        float g = gbuf[r][k] * gs;
+                        float uv = ubuf[r][k] * us;
+                        g = g < limit ? g : limit;
+                        uv = uv < -limit ? -limit : (uv > limit ? limit : uv);
+                        h256[r] = (g / (1.f + std::exp(-g))) * uv;
+                    }
+                    hq_from(h256, hqp + (size_t) by[i0 + k] * h_bytes + (size_t) sb * sb_bytes, kSb);
+                }
+            }
+        } else if (n_run >= 2) {
+            // 256-row L1-fused superblocks: stream 256 rows of gate, then 256 rows of up, then quantize in L1d!
+            alignas(64) float gbuf[kSb][kUses];
+            alignas(64) float ubuf[kSb][kUses];
+            alignas(64) float h256[kSb];
+            for (;;) {
+                const int s = sb_next.fetch_add(1, std::memory_order_relaxed);
+                if (s >= total_sb) break;
+                const int u = s / kNSb;
+                const int sb = s - u * kNSb;
+                const int r0 = sb * kSb;
+                const int i0 = run[u], i1 = run[u + 1];
+                const int m = i1 - i0;
+                const CpuExpert& e = experts[by[i0]];
+                const void* as[kUses];
+                for (int k = 0; k < m; ++k) {
+                    as[k] = actp + (size_t) experts[by[i0 + k]].row * a_bytes;
+                }
+                const uint8_t* gp = e.gate + (size_t) r0 * gu_row;
+                for (int r = 0; r < kSb; r += 4) {
+                    products(tg, kEmbd, 4, m, &gbuf[r], gp + (size_t) r * gu_row, gu_row, as);
+                }
+                const uint8_t* up = e.up + (size_t) r0 * gu_row;
+                for (int r = 0; r < kSb; r += 4) {
+                    products(tg, kEmbd, 4, m, &ubuf[r], up + (size_t) r * gu_row, gu_row, as);
+                }
+                const float gs = e.gate_scale, us = e.up_scale;
+                for (int k = 0; k < m; ++k) {
+                    for (int r = 0; r < kSb; ++r) {
+                        float g = gbuf[r][k] * gs;
+                        float uv = ubuf[r][k] * us;
+                        g = g < limit ? g : limit;
+                        uv = uv < -limit ? -limit : (uv > limit ? limit : uv);
+                        h256[r] = (g / (1.f + std::exp(-g))) * uv;
+                    }
+                    hq_from(h256, hqp + (size_t) by[i0 + k] * h_bytes + (size_t) sb * sb_bytes, kSb);
+                }
+            }
+        } else {
+            // n_run == 1: split 2048 rows into 16 chunks of 128 rows so all 16 threads stay saturated.
+            constexpr int kHalf = 128;
+            constexpr int kChunks = kFf / kHalf;   // 16
+            const int i0 = run[0], i1 = run[1], m = i1 - i0;
+            const CpuExpert& e = experts[by[i0]];
+            const void* as[kUses];
+            for (int k = 0; k < m; ++k) as[k] = actp + (size_t) experts[by[i0 + k]].row * a_bytes;
+            const float gs = e.gate_scale, us = e.up_scale;
+            alignas(64) float gbuf[kHalf][kUses];
+            alignas(64) float ubuf[kHalf][kUses];
+            for (;;) {
+                const int c = sb_next.fetch_add(1, std::memory_order_relaxed);
+                if (c >= kChunks) break;
+                const int r0 = c * kHalf;
+                const uint8_t* gp = e.gate + (size_t) r0 * gu_row;
+                for (int r = 0; r < kHalf; r += 4)
+                    products(tg, kEmbd, 4, m, &gbuf[r], gp + (size_t) r * gu_row, gu_row, as);
+                const uint8_t* up = e.up + (size_t) r0 * gu_row;
+                for (int r = 0; r < kHalf; r += 4)
+                    products(tg, kEmbd, 4, m, &ubuf[r], up + (size_t) r * gu_row, gu_row, as);
+                for (int k = 0; k < m; ++k) {
+                    float* dst = h_single + (size_t) k * kFf + r0;
+                    for (int r = 0; r < kHalf; ++r) {
+                        float g = gbuf[r][k] * gs;
+                        float uv = ubuf[r][k] * us;
+                        g = g < limit ? g : limit;
+                        uv = uv < -limit ? -limit : (uv > limit ? limit : uv);
+                        dst[r] = (g / (1.f + std::exp(-g))) * uv;
+                    }
+                }
+            }
+            if (T > 1) {
+                if (arrived1.fetch_add(1, std::memory_order_acq_rel) + 1 < T) {
+                    while (arrived1.load(std::memory_order_acquire) < T) _mm_pause();
+                }
+            }
+            // Quantize m * 8 superblocks in parallel across threads.
+            const int total_q = m * kNSb;
+            for (int q = tid; q < total_q; q += T) {
+                const int k = q / kNSb, sb = q - k * kNSb;
+                hq_from(h_single + (size_t) k * kFf + (size_t) sb * kSb,
+                        hqp + (size_t) by[i0 + k] * h_bytes + (size_t) sb * sb_bytes, kSb);
+            }
+        }
+
+        // ---- Lightweight in-place spin barrier (~0.5 us) ----
+        if (T > 1) {
+            if (arrived2.fetch_add(1, std::memory_order_acq_rel) + 1 < T) {
+                while (arrived2.load(std::memory_order_acquire) < T) _mm_pause();
+            }
+        }
+
+        // ---- Phase 2: Down projection (outer loop over expert u -> contiguous 256-row DRAM stream!) ----
+        const int r_beg = ((tid * kEmbd) / T) & ~3;
+        const int r_end = (tid + 1 == T) ? kEmbd : (((tid + 1) * kEmbd) / T) & ~3;
+        alignas(64) float acc[kMaxRows][kStrip];
+        for (int s0 = r_beg; s0 < r_end; s0 += kStrip) {
+            const int slen = std::min(kStrip, r_end - s0);
+            for (int row = 0; row < rows; ++row) std::memset(acc[row], 0, (size_t) slen * sizeof(float));
+            for (int u = 0; u < n_run; ++u) {
+                const int i0 = run[u], i1 = run[u + 1];
+                const int m = i1 - i0;
+                const uint8_t* down_base = experts[by[i0]].down + (size_t) s0 * d_row;
+                const void* hs[kUses];
+                float ws[kUses];
+                int rrow[kUses];
+                for (int k = 0; k < m; ++k) {
+                    const int j = by[i0 + k];
+                    hs[k] = hqp + (size_t) j * h_bytes;
+                    ws[k] = experts[j].weight;
+                    rrow[k] = experts[j].row;
+                }
+                for (int r = 0; r < slen; r += 4) {
+                    float ds[4][kUses];
+                    products(td, kFf, 4, m, ds, down_base + (size_t) r * d_row, d_row, hs);
+                    for (int k = 0; k < m; ++k) {
+                        float* dst = acc[rrow[k]] + r;
+                        const float w = ws[k];
+                        dst[0] += w * ds[0][k];
+                        dst[1] += w * ds[1][k];
+                        dst[2] += w * ds[2][k];
+                        dst[3] += w * ds[3][k];
+                    }
+                }
+            }
+            for (int row = 0; row < rows; ++row) {
+                std::memcpy(out + (size_t) row * kEmbd + s0, acc[row], (size_t) slen * sizeof(float));
+            }
+        }
+    };
+
+    if (T == 1) worker_fn(0);
+    else workers.run(T, worker_fn);
+}
+
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
                  float situ_beta, float situ_lb) {
+    static const bool glm5_cpu_opt = [] {
+        const char* v = std::getenv("STRATA_CPU_GLM5_OPT");
+        return !v || v[0] != '0';
+    }();
+    if (glm5_cpu_opt && n > 0 && n <= 64 && rows >= 1 && rows <= 8 &&
+        n_embd == 4096 && n_ff == 2048 && !gelu && !(situ_beta > 0.f) &&
+        !meanwhile && !late && gu_type == u_type &&
+        (gu_type == (int) Q::Type::Q4_K || gu_type == (int) Q::Type::Q5_K || gu_type == (int) Q::Type::Q6_K) &&
+        (d_type == (int) Q::Type::Q4_K || d_type == (int) Q::Type::Q5_K || d_type == (int) Q::Type::Q6_K ||
+         d_type == (int) Q::Type::Q8_0)) {
+        cpu_experts_glm5(workers, experts, n, rows, gu_type, d_type, x, limit, out);
+        return;
+    }
     const Rows tg = rows_of(gu_type), tu = rows_of(u_type), td = rows_of(d_type);
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
@@ -428,18 +722,18 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         one.resize((size_t) 4 * n);
         const int r0 = t * kRowsPerDownTask, r1 = std::min(n_embd, r0 + kRowsPerDownTask);
         for (int r = r0; r < r1;) {
-            const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
+            const int nr = (td.x4 || td.dots) && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has x4 or multi-token rows
             for (int u = 0; u < n_run; ++u) {
                 const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
-                for (int i = runp[u]; i < runp[u + 1]; ++i) {
-                    const int j = byp[i];
-                    const uint8_t* hj = hqp + (size_t) j * h_bytes;
-                    if (nr == 4) {
-                        float o[4];
-                        td.x4(n_ff, o, down, d_row, hj);
-                        for (int q = 0; q < 4; ++q) one[(size_t) q * n + j] = o[q];
-                    } else {
-                        td.dot(n_ff, one.data() + j, down, hj);
+                for (int i = runp[u]; i < runp[u + 1];) {
+                    const int m = std::min(kUses, runp[u + 1] - i);
+                    float ds[4][kUses];
+                    const void* hs[kUses];
+                    for (int k = 0; k < m; ++k) hs[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                    products(td, n_ff, nr, m, ds, down, d_row, hs);
+                    for (int k = 0; k < m; ++k, ++i) {
+                        const int j = byp[i];
+                        for (int q = 0; q < nr; ++q) one[(size_t) q * n + j] = ds[q][k];
                     }
                 }
             }

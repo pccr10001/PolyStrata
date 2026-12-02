@@ -28,6 +28,18 @@ protected:
     void assign_scratch() override;
     int widest() const override;
     int streams() const override;
+#if defined(STRATA_POLY_H100)
+    bool snaps_spread() const override { return true; }
+    bool rows_snaps() const override { return true; }
+    bool scratch_layouts() const override { return true; }
+    bool bells() const override { return true; }
+    bool whole_pdl() const override { return true; }
+    bool router_rows_to_host(int) const override { return !whole_rec_ && !bell_; }
+    int head_key(int il, int n) const override {
+        return blocks_[(size_t) il].dsa ? (pos() + n > (int64_t) idx_top_k_ + kpool_ - 1 ? 1 : 0) : 0;
+    }
+    size_t bf16_act_cols() const override;
+#endif
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void shift_rows(ptrdiff_t by) override;
@@ -53,8 +65,14 @@ private:
         // DSA
         Dev q_a, q_a_norm, q_b, kv_a, kv_a_norm, k_b, v_b;
         Dev idx_k, idx_k_norm, idx_k_norm_b, idx_q_b, idx_proj, idx_gate, idx_ape;
-        uint16_t* lat = nullptr;  ///< max_context * kv_rank, fp16
+        uint16_t* lat = nullptr;        ///< max_context * kv_rank, fp16 (when !q8())
+        int8_t* lat_q8 = nullptr;       ///< max_context * kv_rank, Q8_B8 int8 codes (when q8())
+        uint16_t* lat_scale = nullptr;  ///< max_context * (kv_rank / 8), Q8_B8 fp16 scales (when q8())
+#if defined(STRATA_POLY_H100)
+        uint16_t* pool = nullptr; ///< max_context / kpool * idx_dim, native fp16 (saves 50% VRAM & 50% decode BW)
+#else
         float* pool = nullptr;    ///< max_context / kpool * idx_dim: the indexer's pools (kernels::idx_store())
+#endif
         float* ring = nullptr;    ///< ring_ * 2 * idx_dim: its latest rows
         // dense FFN
         Dev ffn_gate, ffn_up, ffn_down;
@@ -62,11 +80,16 @@ private:
         Dev probs_b_dev;              ///< the same on the card, when the file has it
     };
 
+    bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
     bool batch_heads() const override { return true; }
     void kda(Block& B, int n);
     void dsa(Block& B, int64_t pos, int n);
     void dsa_store(Block& B, int64_t pos, int n);
     void dsa_select(Block& B, int64_t pos, int first, int n);
+#if defined(STRATA_POLY_H100)
+    void dsa_store_at(Block& B, int n);
+    void dsa_select_at(Block& B, int n);
+#endif
     void dense_ffn(Block& B, int il, int n);
 
     std::vector<Block> blocks_;   ///< one a layer of layers_
@@ -84,12 +107,16 @@ private:
 
     // device scratch
     float *mix_ = nullptr, *hcw_ = nullptr;
+#if defined(STRATA_POLY_H100)
+    float* mix_part_ = nullptr;
+#endif
     float *proj_ = nullptr, *qkv_ = nullptr, *fa_ = nullptr, *g1_ = nullptr, *ga_ = nullptr, *g2_ = nullptr,
           *beta_ = nullptr, *gated_ = nullptr;
     float *t1_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *t2_ = nullptr, *kv_ = nullptr, *qabs_ = nullptr,
           *kqv_ = nullptr, *vout_ = nullptr, *ikr_ = nullptr, *ik_ = nullptr, *ig_ = nullptr, *iq_ = nullptr,
           *iw_ = nullptr, *score_ = nullptr, *akeys_ = nullptr, *ascore_ = nullptr;
     size_t akeys_n_ = 0;   ///< floats in akeys_
+    size_t ascore_n_ = 0;  ///< floats in ascore_
     int32_t* sel_ = nullptr;
 
 };

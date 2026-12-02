@@ -12,6 +12,7 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 namespace strata::kernels {
 namespace {
@@ -50,6 +52,39 @@ static_assert(sizeof(Q81Block) == 36);
 #define STRATA_DENSE_I8_SM80 1
 #else
 #define STRATA_DENSE_I8_SM80 0
+#endif
+
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+#define STRATA_DENSE_I8_CPASYNC 1
+#else
+#define STRATA_DENSE_I8_CPASYNC 0
+#endif
+
+constexpr int kI2fMagic = 0x4B400000;
+__device__ __forceinline__ float i2f_small(int p_plus_magic) {
+    return __int_as_float(p_plus_magic) - 12582912.0f;
+}
+
+#if STRATA_DENSE_I8_CPASYNC
+__device__ __forceinline__ void cp_async16_stream(uint32_t dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("{\n .reg .b64 p;\n createpolicy.fractional.L2::evict_first.b64 p, 1.0;\n"
+                 " cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, p;\n}\n" :: "r"(dst), "l"(src));
+#else
+    (void) dst; (void) src;
+#endif
+}
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 #endif
 
 // Standard IQ4_NL / IQ4_XS non-linear int8 codebook packed as 4 little-endian uint32 immediates:
@@ -987,9 +1022,11 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
 //   - Epilogue: single warp-reduction across the 8 warps at the very end of the K loop!
 template <int GTYPE, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
-    const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
+    const uint8_t* __restrict__ weights, const Q81Block* xq_, float* y_,
     int n_in, int n_out, int T) {
 #if STRATA_DENSE_I8_SM80
+    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
+    float* STRATA_PDL_RESTRICT y = y_;
     constexpr int MAX_T = NTILES * 8;
     constexpr int MAX_U32 = chunk_u32_of<GTYPE>();
     const int tid = (int) threadIdx.x;
@@ -1036,6 +1073,37 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                                (GTYPE == kTypeIQ4_NL) ? ((size_t) k_blk0 * 18u) :
                                ((size_t) (k_blk0 >> 3) * kChunkBytes);
 
+        // 8 warps cooperatively load 16 weight rows (constant weights: iter 0 overlaps preceding kernel before pdl_wait!).
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int lr = warp * 2 + rr;
+            if (r_base + lr < n_out) {
+                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
+                if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
+                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+                    for (int u = lane; u < full_u32; u += 32) s_w[lr][u] = __ldg(p32 + u);
+                } else {
+                    const bool al4 = (((uintptr_t) p & 3u) == 0u);
+                    if (al4) {
+                        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+                        for (int u = lane; u < full_u32; u += 32) s_w[lr][u] = __ldg(p32 + u);
+                    } else {
+                        for (int u = lane; u < full_u32; u += 32) {
+                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p + u * 4);
+                            s_w[lr][u] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
+                        }
+                    }
+                    if (has_tail2 && lane == 0) {
+                        s_w[lr][full_u32] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + full_u32 * 4));
+                    }
+                }
+            }
+        }
+        if (k_blk0 == 0) {
+            pdl_trigger();
+            pdl_wait();
+        }
+
         // 256 threads load <= 128 activation blocks (at most 1 block per 2 threads -> 1 cycle!).
         if (tid < MAX_T * 8) {
             const int t = tid >> 3;
@@ -1077,32 +1145,6 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                 uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
                 dst4[0] = make_uint4(0u, 0u, 0u, 0u);
                 dst4[1] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
-
-        // 8 warps cooperatively load 16 weight rows (ONLY 2 rows per warp, 100% coalesced 128B transactions!).
-#pragma unroll
-        for (int rr = 0; rr < 2; ++rr) {
-            const int lr = warp * 2 + rr;
-            if (r_base + lr < n_out) {
-                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
-                if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
-                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
-                    for (int u = lane; u < full_u32; u += 32) s_w[lr][u] = __ldg(p32 + u);
-                } else {
-                    const bool al4 = (((uintptr_t) p & 3u) == 0u);
-                    for (int u = lane; u < full_u32; u += 32) {
-                        if (al4) {
-                            s_w[lr][u] = __ldg(reinterpret_cast<const uint32_t*>(p) + u);
-                        } else {
-                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p + u * 4);
-                            s_w[lr][u] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
-                        }
-                    }
-                    if (has_tail2 && lane == 0) {
-                        s_w[lr][full_u32] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + full_u32 * 4));
-                    }
-                }
             }
         }
         __syncthreads();
@@ -1680,21 +1722,349 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
 #endif
 }
 
-int current_cc() {
-#if defined(__HIPCC__)
-    return 0;
-#else
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
-    int mj = 0, mn = 0;
-    if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
+// ---- Pipelined cp.async + Hibana Self-Resetting Split-K Q8_0 INT8 Tensor Core Decode/Verify Kernel (sm_80+) ----
+// 4 warps (128 threads), 16 output rows x (NTILES*8) tokens per CTA, STAGES=3 ring buffer with 1 __syncthreads() per
+// K=256 superblock:
+//   - Weight loads use 16-byte cp.async.cg.shared.global.L2::cache_hint (L2::evict_first) with zero modulo arithmetic
+//     (272 B = 17 x 16 B per 8 Q8_0 blocks; lane < 17 loads 4 rows per warp -> 2.5-2.9 TB/s on H100 HBM3).
+//   - Hopper PDL: stage 0 weights issue BEFORE pdl_wait(); activations (xq) and outputs (y) drop __restrict__ and
+//     never use __ldg so nothing is hoisted before griddepcontrol.wait.
+//   - Adaptive split-K (for n_out <= 8192 where n_tiles <= 512 under-fills 132 H100 SMs): grid dim3(splits, n_tiles)
+//     co-schedules splits of the same row tile in L2, accumulating into per-(dev, stream) workspace with self-resetting
+//     atomic counters (zero cudaMemset per launch, CUDA-graph safe, deterministic ascending split reduction order).
+template <int NTILES, int STAGES, bool SPLIT>
+__global__ void __launch_bounds__(128) dense_i8_tc_q8_0_pipe_kernel(
+    const uint8_t* __restrict__ weights, const Q81Block* xq_, float* y_,
+    float* ws_, int* counters_, int n_in, int n_out, int T) {
+#if STRATA_DENSE_I8_CPASYNC
+    const Q81Block* STRATA_PDL_RESTRICT xq = xq_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    float* STRATA_PDL_RESTRICT ws = ws_;
+    int* STRATA_PDL_RESTRICT counters = counters_;
+
+    constexpr int WARPS = 4;
+    constexpr int MAX_T = NTILES * 8;
+    constexpr int ROWS_PER_WARP = 16 / WARPS;
+    constexpr int SUBS_PER_WARP = 8 / WARPS;
+    constexpr int kTileElems = MAX_T * 16;
+
+    const int tile_idx = SPLIT ? (int) blockIdx.y : (int) blockIdx.x;
+    const int sp_idx   = SPLIT ? (int) blockIdx.x : 0;
+    const int splits   = SPLIT ? (int) gridDim.x  : 1;
+
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int tig  = lane & 3;
+
+    const int r_base = tile_idx * 16;
+    const int r0 = r_base + g;
+    const int r1 = r_base + 8 + g;
+    const bool v0 = r0 < n_out;
+    const bool v1 = r1 < n_out;
+
+    const int nb32 = n_in >> 5;
+    const int n_chunks = nb32 >> 3;  // n_in % 256 == 0 checked by host dispatcher
+    const int ch0 = SPLIT ? (sp_idx * n_chunks) / splits : 0;
+    const int ch1 = SPLIT ? ((sp_idx + 1) * n_chunks) / splits : n_chunks;
+    const int n_iter = max(0, ch1 - ch0);
+    const size_t rbytes = (size_t) nb32 * 34u;
+
+    __shared__ alignas(16) uint4 s_w[STAGES][16][17];
+    __shared__ alignas(16) uint32_t s_xq[STAGES][MAX_T * 64];
+    __shared__ float s_dx[STAGES][MAX_T * 8];
+    const uint32_t sw_base = (uint32_t) __cvta_generic_to_shared(s_w);
+
+    const uint8_t* w_row_ptr[ROWS_PER_WARP];
+#pragma unroll
+    for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+        const int lr = warp * ROWS_PER_WARP + rr;
+        const int row = min(r_base + lr, n_out - 1);
+        w_row_ptr[rr] = weights + (size_t) row * rbytes;
     }
-    return mj * 10 + mn;
+
+    auto issue_w = [&](int ch, int st) {
+        const size_t blk_off = (size_t) (ch * 8) * 34u;
+        if (lane < 17) {
+#pragma unroll
+            for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+                const int lr = warp * ROWS_PER_WARP + rr;
+                cp_async16_stream(sw_base + ((st * 16 + lr) * 17 + lane) * 16,
+                                  w_row_ptr[rr] + blk_off + lane * 16);
+            }
+        }
+        cp_commit();
+    };
+
+    const int n_xblk = T * 8;
+    auto issue_xq = [&](int ch, int st) {
+        const int k_blk0 = ch * 8;
+        if (tid < MAX_T * 8) {
+            const int t = tid >> 3;
+            const int b = tid & 7;
+            s_dx[st][tid] = (t < T) ? __low2float(xq[(size_t) t * nb32 + k_blk0 + b].ds) : 0.0f;
+        }
+        // 4 threads per Q81Block (q = tid & 3) each load qp[q] and qp[q + 4] together: 32 blocks/pass, 100% coalesced.
+        const int q = tid & 3;
+        const int tb0 = tid >> 2;  // 0..31
+        if constexpr (NTILES == 1) {
+            if (tb0 < n_xblk) {
+                const int t = tb0 >> 3, b = tb0 & 7;
+                const uint32_t* qp = reinterpret_cast<const uint32_t*>(xq[(size_t) t * nb32 + k_blk0 + b].qs);
+                const uint32_t v0 = qp[q];
+                const uint32_t v1 = qp[q + 4];
+                s_xq[st][tb0 * 8 + q]     = v0;
+                s_xq[st][tb0 * 8 + q + 4] = v1;
+            }
+            const int tb1 = tb0 + 32;
+            if (tb1 < n_xblk) {
+                const int t = tb1 >> 3, b = tb1 & 7;
+                const uint32_t* qp = reinterpret_cast<const uint32_t*>(xq[(size_t) t * nb32 + k_blk0 + b].qs);
+                const uint32_t v0 = qp[q];
+                const uint32_t v1 = qp[q + 4];
+                s_xq[st][tb1 * 8 + q]     = v0;
+                s_xq[st][tb1 * 8 + q + 4] = v1;
+            }
+        } else {
+            for (int tb = tb0; tb < n_xblk; tb += 32) {
+                const int t = tb >> 3, b = tb & 7;
+                const uint32_t* qp = reinterpret_cast<const uint32_t*>(xq[(size_t) t * nb32 + k_blk0 + b].qs);
+                const uint32_t v0 = qp[q];
+                const uint32_t v1 = qp[q + 4];
+                s_xq[st][tb * 8 + q]     = v0;
+                s_xq[st][tb * 8 + q + 4] = v1;
+            }
+        }
+    };
+
+    float acc[NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    // Hopper PDL: issue constant stage-0 weights BEFORE pdl_wait(), then wait before touching xq.
+    if (n_iter > 0) issue_w(ch0, 0);
+    pdl_trigger();
+    pdl_wait();
+    if (n_iter > 0) issue_xq(ch0, 0);
+
+    const int prime = min(STAGES - 1, n_iter);
+    for (int p = 1; p < prime; ++p) {
+        issue_w(ch0 + p, p);
+        issue_xq(ch0 + p, p);
+    }
+
+    for (int it = 0; it < n_iter; ++it) {
+        if (it + STAGES - 1 < n_iter) cp_wait<STAGES - 2>();
+        else cp_wait<0>();
+        __syncthreads();
+
+        const int next_it = it + STAGES - 1;
+        if (next_it < n_iter) {
+            const int nst = next_it % STAGES;
+            issue_w(ch0 + next_it, nst);
+            issue_xq(ch0 + next_it, nst);
+        }
+
+        const int st = it % STAGES;
+        const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(s_w[st][g]);
+        const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(s_w[st][8 + g]);
+
+#pragma unroll
+        for (int sub = 0; sub < SUBS_PER_WARP; ++sub) {
+            const int b = warp + sub * WARPS;
+            const uint8_t* p0 = blk0 + b * 34;
+            const uint8_t* p1 = blk1 + b * 34;
+            const float dw0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+            const float dw1 = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+            const uint32_t a0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0u;
+            const uint32_t a2 = v0 ? smem_ld32_b2(p0 + 18 + tig * 4) : 0u;
+            const uint32_t a1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0u;
+            const uint32_t a3 = v1 ? smem_ld32_b2(p1 + 18 + tig * 4) : 0u;
+
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = (tg < T) ? s_xq[st][(tg * 8 + b) * 8 + tig] : 0u;
+                const uint32_t b1 = (tg < T) ? s_xq[st][(tg * 8 + b) * 8 + 4 + tig] : 0u;
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                acc[nt][0] = fmaf(dw0 * s_dx[st][t0 * 8 + b], i2f_small(d[0] + kI2fMagic), acc[nt][0]);
+                acc[nt][1] = fmaf(dw0 * s_dx[st][t1 * 8 + b], i2f_small(d[1] + kI2fMagic), acc[nt][1]);
+                acc[nt][2] = fmaf(dw1 * s_dx[st][t0 * 8 + b], i2f_small(d[2] + kI2fMagic), acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * s_dx[st][t1 * 8 + b], i2f_small(d[3] + kI2fMagic), acc[nt][3]);
+            }
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+
+    // Alias warp reduction scratch onto s_w (WARPS * MAX_T * 16 * 4 <= 4096 B << 13056 B).
+    float (*s_red)[MAX_T][16] = reinterpret_cast<float (*)[MAX_T][16]>(s_w);
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int t0 = nt * 8 + 2 * tig;
+        const int t1 = t0 + 1;
+        s_red[warp][t0][g]     = acc[nt][0];
+        s_red[warp][t1][g]     = acc[nt][1];
+        s_red[warp][t0][8 + g] = acc[nt][2];
+        s_red[warp][t1][8 + g] = acc[nt][3];
+    }
+    __syncthreads();
+
+    if constexpr (!SPLIT) {
+        for (int idx = tid; idx < T * 16; idx += 128) {
+            const int tk = idx >> 4;
+            const int lr = idx & 15;
+            const int row = r_base + lr;
+            if (row < n_out) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < WARPS; ++w) sum += s_red[w][tk][lr];
+                y[(size_t) tk * n_out + row] = sum;
+            }
+        }
+        return;
+    }
+
+    // Split-K reduction: write this split's tile partial to contiguous tile_ws[sp_idx][idx] (L2 hot).
+    float* tile_ws = ws + (size_t) tile_idx * (size_t) splits * (size_t) kTileElems;
+    for (int idx = tid; idx < T * 16; idx += 128) {
+        const int tk = idx >> 4;
+        const int lr = idx & 15;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) sum += s_red[w][tk][lr];
+        __stcg(tile_ws + (size_t) sp_idx * (size_t) kTileElems + idx, sum);
+    }
+    __shared__ int is_last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) is_last = (atomicAdd(counters + tile_idx, 1) == splits - 1);
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    for (int idx = tid; idx < T * 16; idx += 128) {
+        const int tk = idx >> 4;
+        const int lr = idx & 15;
+        const int row = r_base + lr;
+        if (row < n_out) {
+            float total = 0.0f;
+            for (int sp = 0; sp < splits; ++sp) {
+                total += __ldcg(tile_ws + (size_t) sp * (size_t) kTileElems + idx);
+            }
+            y[(size_t) tk * n_out + row] = total;
+        }
+    }
+    if (tid == 0) atomicExch(counters + tile_idx, 0);
+#else
+    (void) weights; (void) xq_; (void) y_; (void) ws_; (void) counters_; (void) n_in; (void) n_out; (void) T;
 #endif
 }
+
+struct DevInfo {
+    int cc = 0;
+    int sms = 0;
+};
+
+DevInfo current_dev_info() {
+#if defined(__HIPCC__)
+    return {};
+#else
+    static DevInfo cache[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void) cudaGetLastError(); return {}; }
+    if (cache[dev].cc == 0) {
+        int mj = 0, mn = 0, sms = 0;
+        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
+            cache[dev] = {mj * 10 + mn, sms};
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return cache[dev];
+#endif
+}
+
+int current_cc() {
+    return current_dev_info().cc;
+}
+
+#if !defined(__HIPCC__)
+constexpr int kSplitMaxTiles  = 512;
+constexpr int kSplitMaxSplits = 8;
+constexpr int kSplitMaxElems  = 256;  // NTILES=2 -> 16 * 16
+
+struct SplitKWs {
+    int dev = -1;
+    cudaStream_t stream = nullptr;
+    float* ws = nullptr;
+    int* counters = nullptr;
+};
+
+bool splitk_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8_SPLITK");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool get_splitk_ws(cudaStream_t s, float*& ws_out, int*& cnt_out) {
+    if (!splitk_enabled()) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return false; }
+
+    static std::mutex mtx;
+    static SplitKWs slots[8];
+    static int n_slots = 0;
+
+    std::lock_guard<std::mutex> lk(mtx);
+    for (int i = 0; i < n_slots; ++i) {
+        if (slots[i].dev == dev && slots[i].stream == s) {
+            ws_out = slots[i].ws;
+            cnt_out = slots[i].counters;
+            return true;
+        }
+    }
+    if (n_slots >= 8) return false;
+
+    // Never allocate during CUDA graph capture: fall back to splits=1 cleanly.
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    float* ws = nullptr;
+    int* cnt = nullptr;
+    const size_t ws_bytes = (size_t) kSplitMaxTiles * kSplitMaxSplits * kSplitMaxElems * sizeof(float);
+    const size_t cnt_bytes = (size_t) kSplitMaxTiles * sizeof(int);
+    if (cudaMalloc(&ws, ws_bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (cudaMalloc(&cnt, cnt_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaFree(ws);
+        return false;
+    }
+    if (cudaMemsetAsync(cnt, 0, cnt_bytes, s) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaFree(cnt);
+        (void) cudaFree(ws);
+        return false;
+    }
+    slots[n_slots++] = {dev, s, ws, cnt};
+    ws_out = ws;
+    cnt_out = cnt;
+    return true;
+}
+#endif
 
 }  // namespace
 
@@ -1738,16 +2108,59 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     if ((n_in % align_k) != 0) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    const unsigned grid = (unsigned) ((n_out + 15) / 16);
+    const int n_tiles = (n_out + 15) / 16;
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 
+#if !defined(__HIPCC__)
+    // Fast path for Q8_0 on sm_80+: 3-stage cp.async streaming pipeline + adaptive self-resetting split-K + PDL.
+    const DevInfo dev = current_dev_info();
+    if (ggml_type == kTypeQ8_0 && dev.cc >= 80 && (n_in % 256) == 0 && (((uintptr_t) weights & 15u) == 0u)) {
+        const int n_chunks = n_in / 256;
+        int splits = 1;
+        if (n_tiles <= kSplitMaxTiles && n_chunks >= 4 && dev.sms > 0) {
+            const int target_ctas = dev.sms * 6;
+            const int want = (target_ctas + n_tiles - 1) / n_tiles;
+            const int max_sp = std::min(kSplitMaxSplits, n_chunks / 2);
+            if (want >= 6 && max_sp >= 8) splits = 8;
+            else if (want >= 3 && max_sp >= 4) splits = 4;
+            else if (want >= 2 && max_sp >= 2) splits = 2;
+        }
+        float* ws = nullptr;
+        int* cnt = nullptr;
+        if (splits > 1 && !get_splitk_ws(s, ws, cnt)) {
+            splits = 1;
+        }
+        if (splits > 1) {
+            const dim3 grid((unsigned) splits, (unsigned) n_tiles);
+            if (T <= 8) {
+                launch_pdl(dense_i8_tc_q8_0_pipe_kernel<1, 3, true>, grid, dim3(128), 0, s,
+                           w, xq, y, ws, cnt, n_in, n_out, T);
+            } else {
+                launch_pdl(dense_i8_tc_q8_0_pipe_kernel<2, 3, true>, grid, dim3(128), 0, s,
+                           w, xq, y, ws, cnt, n_in, n_out, T);
+            }
+        } else {
+            const dim3 grid((unsigned) n_tiles, 1u);
+            if (T <= 8) {
+                launch_pdl(dense_i8_tc_q8_0_pipe_kernel<1, 3, false>, grid, dim3(128), 0, s,
+                           w, xq, y, (float*) nullptr, (int*) nullptr, n_in, n_out, T);
+            } else {
+                launch_pdl(dense_i8_tc_q8_0_pipe_kernel<2, 3, false>, grid, dim3(128), 0, s,
+                           w, xq, y, (float*) nullptr, (int*) nullptr, n_in, n_out, T);
+            }
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
+
+    const dim3 grid((unsigned) n_tiles);
     auto launch = [&](auto type_tag) {
         constexpr int GT = decltype(type_tag)::value;
         if (T <= 8) {
-            dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            launch_pdl(dense_i8_tc_decode_ksplit_kernel<GT, 1>, grid, dim3(256), 0, s, w, xq, y, n_in, n_out, T);
         } else {
-            dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            launch_pdl(dense_i8_tc_decode_ksplit_kernel<GT, 2>, grid, dim3(256), 0, s, w, xq, y, n_in, n_out, T);
         }
     };
 

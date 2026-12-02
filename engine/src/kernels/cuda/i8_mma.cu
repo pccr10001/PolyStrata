@@ -65,13 +65,24 @@ void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t
     if (rows <= 0) return;
     float* d = (float*) ((char*) xq + (size_t) rows * (size_t) K);
     const unsigned gx = (unsigned) (rows < 32768 ? rows : 32768);   // a block a row, over the grid's two sides
-    const dim3 grid(gx, (unsigned) ((rows + gx - 1) / gx));
-    if ((uintptr_t) x % 16 == 0 && ld % 4 == 0)
+    const unsigned gy = (unsigned) ((rows + gx - 1) / gx);
+    if ((uintptr_t) x % 16 == 0 && ld % 4 == 0) {
+        // On wide-SM cards (e.g. H100's 132 SMs), small row counts under-fill the GPU with 1 block/row: split K across gridDim.z.
+        unsigned gz = 1;
+        const int chunks = ((K / 4) + I8M_NT - 1) / I8M_NT;
+        if (rows < 1024 && chunks > 1) {
+            const int want = (int) ((1024 + rows - 1) / rows);
+            const int cap = chunks < want ? chunks : want;
+            gz = (unsigned) (cap < 65535 ? cap : 65535);
+        }
+        const dim3 grid(gx, gy, gz);
         i8m_quantize4_kernel<<<grid, I8M_NT, 0, (cudaStream_t) stream>>>(x, ids, (long long) ld, K, (long long) rows, (uint32_t*) xq, d,
                                                                          d + (size_t) rows * (size_t) (K / 32));
-    else
+    } else {
+        const dim3 grid(gx, gy);
         i8m_quantize_kernel<<<grid, I8M_NT, 0, (cudaStream_t) stream>>>(x, ids, (long long) ld, K, (long long) rows, (uint32_t*) xq, d,
                                                                         d + (size_t) rows * (size_t) (K / 32));
+    }
     check("gemm_iq_i8_quantize");
 }
 
@@ -79,6 +90,7 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
                         const int32_t* from, const int64_t* at) {
     if (!gemm_iq_i8_takes(ty, K) || n_out <= 0 || n_mats <= 0 || max_rows <= 0 || total_rows <= 0) return false;
+    if (!bounds && n_mats != 1) return false;
     const I8mCard card = i8m_card();
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -86,12 +98,13 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
     const uint8_t* X = (const uint8_t*) xq;
     const float* XD = (const float*) (X + (size_t) total_rows * (size_t) K);
     const float* XS = XD + (size_t) total_rows * (size_t) (K / 32);
+    const int32_t single_rows = bounds ? 0 : (int32_t) total_rows;
     cudaStream_t s = (cudaStream_t) stream;
     switch (ty) {
 #define STRATA_I8M_CASE(T) \
         case T: \
             return i8m_launch_type<T>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, \
-                                      ids, from, (const long long*) at, Y, (long long) ldy);
+                                      ids, from, (const long long*) at, Y, (long long) ldy, single_rows);
         STRATA_I8M_TYPES(STRATA_I8M_CASE)
 #undef STRATA_I8M_CASE
         default: return false;

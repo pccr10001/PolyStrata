@@ -185,6 +185,38 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
   endif()
 
+  set(_strata_poly_h100_lib "")
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    add_library(strata_poly_h100 STATIC src/poly/kda_mma.cu src/poly/dsa_h100.cu src/poly/hibana_opt.cu)
+    # Build sm_90a Hopper WGMMA MoE fused-dequant kernel as a separate object library (matching strata_poly_nvfp4_x2)
+    set(_strata_wgmma_archs "")
+    foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+      if(_a MATCHES "^90(a)?(-(real|virtual))?$")
+        string(REGEX REPLACE "^90(-|$)" "90a\\1" _a90a "${_a}")
+        list(APPEND _strata_wgmma_archs "${_a90a}")
+      endif()
+    endforeach()
+    if(_strata_wgmma_archs)
+      add_library(strata_poly_wgmma_h100 OBJECT src/poly/wgmma_moe_h100.cu)
+      target_include_directories(strata_poly_wgmma_h100 PRIVATE
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
+                                 ${_strata_gpu_include_directories})
+      target_compile_definitions(strata_poly_wgmma_h100 PRIVATE STRATA_POLY_H100=1 STRATA_POLY_WGMMA_90A=1)
+      set_target_properties(strata_poly_wgmma_h100 PROPERTIES CUDA_ARCHITECTURES "${_strata_wgmma_archs}")
+      target_sources(strata_poly_h100 PRIVATE $<TARGET_OBJECTS:strata_poly_wgmma_h100>)
+    else()
+      target_sources(strata_poly_h100 PRIVATE src/poly/wgmma_moe_h100.cu)
+    endif()
+    target_include_directories(strata_poly_h100 PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/include
+                               ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
+                               ${_strata_gpu_include_directories})
+    target_compile_definitions(strata_poly_h100 PUBLIC STRATA_POLY_H100=1)
+    target_link_libraries(strata_poly_h100 PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    set(_strata_poly_h100_lib strata_poly_h100)
+  endif()
+
   if(STRATA_ENABLE_CUDA AND TARGET strata_gdn_mma)
     target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)
     target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
@@ -200,7 +232,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/cpu_experts.cpp src/poly/kernels.cu
                    src/poly/kernels_dsv4.cu src/core/conversation_memory.cpp)
     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-    target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+    target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_mmq ${_strata_poly_h100_lib} strata_kernels strata_spec strata_quant
                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} CUDA::cuda_driver Threads::Threads)
   endif()
 
@@ -216,7 +248,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   else()
     set(_strata_poly_driver CUDA::cuda_driver)
   endif()
-  target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(strata-poly PRIVATE strata_poly_mmq ${_strata_poly_h100_lib} strata_kernels strata_spec strata_quant
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
@@ -236,7 +268,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                       src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
-  target_link_libraries(poly_draft_race_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(poly_draft_race_test PRIVATE strata_poly_mmq ${_strata_poly_h100_lib} strata_kernels strata_spec strata_quant
                                                     ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                     ${_strata_poly_driver} Threads::Threads)
   # a layer split's greedy tokens, picked on the card and from the logits, against one card's; needs the model file,
@@ -248,7 +280,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                              src/core/conversation_memory.cpp)
   target_include_directories(poly_layer_split_picks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${_strata_gpu_include_directories})
-  target_link_libraries(poly_layer_split_picks_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(poly_layer_split_picks_test PRIVATE strata_poly_mmq ${_strata_poly_h100_lib} strata_kernels strata_spec strata_quant
                                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                            ${_strata_poly_driver} Threads::Threads)
   # the engine's logits for a list of tokens as raw floats, to compare two builds or settings; needs the model file,
@@ -260,7 +292,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                   src/core/conversation_memory.cpp)
   target_include_directories(poly_logits_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
-  target_link_libraries(poly_logits_dump PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(poly_logits_dump PRIVATE strata_poly_mmq ${_strata_poly_h100_lib} strata_kernels strata_spec strata_quant
                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                 ${_strata_poly_driver} Threads::Threads)
   # a prompt batch's routing on the card against the hosts' routing; needs a card, so it is run by hand

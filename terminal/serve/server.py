@@ -2121,7 +2121,7 @@ class StrataEngine:
         return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
                                            e[1]))
 
-    SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
+    SOLO_AGAIN_MAX = 64     # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
@@ -4350,6 +4350,7 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
+        self.max_tokens_cap = 0                       # optional hard server-side output token cap (0 = off)
         self.drop_oldest = False                      # #17 (opt-in): a conversation too long loses its oldest turns
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
         self.preserve_thinking = False                # #25 (opt-in): earlier turns keep their thinking in the prompt
@@ -6309,6 +6310,13 @@ class Service:
                                           f"pinned prefix ({len(prefix_ids)} tokens) exceeds context ({ctx})",
                                           prompt=len(prefix_ids), context=ctx)
                 return ids, kwargs.get("enable_thinking", True) is not False, 0
+        cap = getattr(self, "max_tokens_cap", 0) or 0
+        if cap > 0:
+            if max_new is None or max_new <= 0:
+                max_new = cap
+            elif max_new > cap:
+                print(f"[strata] max_tokens {max_new} capped to {cap} (max_tokens_cap)", flush=True)
+                max_new = cap
         room = ctx - CTX_SLACK - len(ids)
         fit = self.fit_max_tokens or self.drop_oldest
         if max_new is None or max_new <= 0 or (fit and room < 1):
@@ -7798,7 +7806,7 @@ def body_limit() -> int:
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.1"                       # HTTP/1.1 + chunked SSE (0\r\n\r\n terminator) + Connection: close
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -7806,6 +7814,7 @@ def make_handler(svc: Service):
         held = None                                         # #38: what the request holds until it ends (its model)
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
+        _sse_chunked = False                                # True when SSE uses HTTP/1.1 Transfer-Encoding: chunked
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
         def log_message(self, fmt, *args):
@@ -7964,10 +7973,9 @@ def make_handler(svc: Service):
             return False
 
         def end_headers(self):
-            # HTTP/1.0 without keep-alive: the server closes the connection after every response.  Say so, or a
-            # client that pools connections (.NET's SocketsHttpHandler) can put its next request on this socket
-            # before the close reaches it, and that request fails with "response ended prematurely" without the
-            # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous answer).
+            # Always close the connection after every response (never keep-alive across requests),
+            # so clients that pool connections never pipeline a second request onto a closing socket.
+            self.close_connection = True
             self.send_header("Connection", "close")
             super().end_headers()
 
@@ -8950,10 +8958,13 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
+            self._sse_chunked = (getattr(self, "request_version", "HTTP/1.0") >= "HTTP/1.1")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            if self._sse_chunked:
+                self.send_header("Transfer-Encoding", "chunked")
             self._cors()
             self.end_headers()
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
@@ -8964,6 +8975,25 @@ def make_handler(svc: Service):
                     self.connection.settimeout(min(limits))
                 except OSError:
                     pass
+
+        def _sse_write(self, data: bytes):
+            if not data:
+                return
+            if self._sse_chunked:
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+            else:
+                self.wfile.write(data)
+            self.wfile.flush()
+
+        def _sse_end(self):
+            if not self._sse_chunked:
+                return
+            self._sse_chunked = False
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                pass
 
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
@@ -9114,18 +9144,19 @@ def make_handler(svc: Service):
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        self._sse_write(b": keep-alive\n\n")       # an SSE comment: clients ignore it
                     elif split_usage and c.get("usage") is not None:
                         head = {k: v for k, v in c.items() if k != "usage"}
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                            self._sse_write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                        self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                self._sse_write(b"data: [DONE]\n\n")
+                self._sse_end()
             except OSError:
+                self._sse_chunked = False
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
                 chunks.close()
@@ -9140,6 +9171,7 @@ def make_handler(svc: Service):
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
                 self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
             except ClientGone:
+                self._sse_chunked = False
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._chat_failed(self._stream_crashed())
@@ -9157,9 +9189,10 @@ def make_handler(svc: Service):
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
             try:
-                self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
-                self.wfile.flush()
+                self._sse_write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
+                self._sse_end()
             except OSError:
+                self._sse_chunked = False
                 self._note(outcome="disconnected")
 
         def _responses_ready(self, req, events):
@@ -9169,10 +9202,11 @@ def make_handler(svc: Service):
             self._sse()
             try:
                 for e in events:
-                    self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                    self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
+                                    json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self._sse_end()
             except OSError:
+                self._sse_chunked = False
                 self._note(outcome="disconnected")
 
         def _responses(self, req):
@@ -9248,8 +9282,8 @@ def make_handler(svc: Service):
             last = time.monotonic()
 
             def send(e):
-                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
+                                json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
 
             try:
                 for e in items:
@@ -9260,12 +9294,13 @@ def make_handler(svc: Service):
                             send(asm.in_progress())
                             last = time.monotonic()
                         else:
-                            self.wfile.write(b": keep-alive\n\n")
+                            self._sse_write(b": keep-alive\n\n")
                     else:
                         send(e)
                         last = time.monotonic()
-                    self.wfile.flush()
+                self._sse_end()
             except OSError:
+                self._sse_chunked = False
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
                 items.close()
@@ -9282,6 +9317,7 @@ def make_handler(svc: Service):
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._responses_failed(asm, str(e), "server_error", send)
             except ClientGone:
+                self._sse_chunked = False
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._responses_failed(asm, self._stream_crashed(), "server_error", send)
@@ -9291,9 +9327,9 @@ def make_handler(svc: Service):
             self._note(error=e["response"]["error"])
             try:
                 send(e)
-                self.wfile.flush()
+                self._sse_end()
             except OSError:
-                pass
+                self._sse_chunked = False
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
@@ -9418,32 +9454,35 @@ def make_handler(svc: Service):
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._sse_write(b": keep-alive\n\n")
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                        self._sse_write(f"event: {name}\n".encode() + b"data: " +
+                                        json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self._sse_end()
             except OSError:
+                self._sse_chunked = False
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(died_note(e), "api_error")
             except QueueWaitExpired as e:
                 err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                    "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                try:
+                    self._sse_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                    self._sse_end()
+                except OSError:
+                    self._sse_chunked = False
+                    self._note(outcome="disconnected")
             except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(str(e), "api_error")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
             except ClientGone:
+                self._sse_chunked = False
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._anthropic_failed(self._stream_crashed(), "api_error")
@@ -9452,8 +9491,10 @@ def make_handler(svc: Service):
             err = {"type": "error", "error": {"type": kind, "message": message}}
             self._note(error=err["error"])
             try:
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_end()
             except OSError:
+                self._sse_chunked = False
                 self._note(outcome="disconnected")
 
     return Handler
@@ -9794,6 +9835,11 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise ValueError(f"\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
+    mtc = cfg.get("max_tokens_cap", 0)
+    if mtc is None:
+        mtc = 0
+    if isinstance(mtc, bool) or not isinstance(mtc, int) or mtc < 0:
+        raise ValueError(f"\"max_tokens_cap\" must be a whole number >= 0 (0 = off), not {mtc!r}")
     budget = cfg.get("reasoning_budget_tokens")        # #123: a default thinking budget for every request
     if budget is not None:
         budget_tokens(budget)
@@ -9825,6 +9871,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "cache_dir": over["cache_dir"] if "cache_dir" in over else cfg.get("cache_dir") or None,
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "repeat_stop_tokens": rs,
+        "max_tokens_cap": mtc,
         "reasoning_budget_tokens": budget if budget is not None else 0,
         "reasoning_loop_recovery": loops,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
@@ -10425,6 +10472,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.model_arch = None
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if svc.max_tokens_cap:
+        print(f"[strata] max_tokens hard cap: {svc.max_tokens_cap} tokens", flush=True)
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)

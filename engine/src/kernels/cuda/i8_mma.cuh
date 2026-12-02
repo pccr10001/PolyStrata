@@ -500,12 +500,26 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
                                                               float* __restrict__ ds) {
     const long long row = (long long) blockIdx.y * gridDim.x + blockIdx.x;
     if (row >= rows) return;
-    const float4* src = (const float4*) (x + (ids ? (long long) ids[row] : row) * ld);
-    const int n4 = K / 4, nb = K / 32;
-    for (int i0 = 0; i0 < n4; i0 += I8M_NT) {   // (every lane of a warp goes round together: the shuffles need them all)
+#if !defined(__HIPCC__)
+    const long long src_row = ids ? (long long) __ldg(ids + row) : row;
+#else
+    const long long src_row = ids ? (long long) ids[row] : row;
+#endif
+    const float4* __restrict__ src = (const float4*) (x + src_row * ld);
+    const int n4 = K >> 2, nb = K >> 5;
+    uint32_t* __restrict__ q_row = q + row * n4;
+    float* __restrict__ d_row = d + row * nb;
+    float* __restrict__ ds_row = ds + row * nb;
+    const int stride = I8M_NT * (int) gridDim.z;
+#pragma unroll 4
+    for (int i0 = (int) blockIdx.z * I8M_NT; i0 < n4; i0 += stride) {   // (every lane of a warp goes round together: the shuffles need them all)
         const int i = i0 + threadIdx.x;
         const bool in = i < n4;
+#if !defined(__HIPCC__)
+        const float4 v = in ? __ldg(src + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
         const float4 v = in ? src[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -516,12 +530,13 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
         if (!in) continue;
-        q[(row * K) / 4 + i] = (uint32_t) (c0 & 255) | ((uint32_t) (c1 & 255) << 8) | ((uint32_t) (c2 & 255) << 16) |
-                               ((uint32_t) (c3 & 255) << 24);
+        q_row[i] = (uint32_t) (c0 & 255) | ((uint32_t) (c1 & 255) << 8) | ((uint32_t) (c2 & 255) << 16) |
+                   ((uint32_t) (c3 & 255) << 24);
         if ((threadIdx.x & 7) == 0) {
             const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
-            d[row * nb + i / 8] = scale;
-            ds[row * nb + i / 8] = scale * (float) sum;
+            const int b = i >> 3;
+            d_row[b] = scale;
+            ds_row[b] = scale * (float) sum;
         }
     }
 }
@@ -559,8 +574,17 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
     int* const s_id = (int*) (smem + SM::o_id);              // [MT]: the row of Y, -1 past the last
     uint32_t* const s_raw = smem + SM::o_raw;                // RAW: [WR][RW]: a stage of the weight rows as stored
 
-    const int e = blockIdx.y / ch_per_e, ch = blockIdx.y % ch_per_e;
-    const int c0 = bounds[e] + ch * MT, r1 = bounds[e + 1];
+    // When bounds == nullptr (single dense matrix), ch_per_e carries total_rows with zero H2D bounds copy.
+    int e = 0, c0, r1;
+    if (bounds) {
+        e = (int) (blockIdx.y / ch_per_e);
+        const int ch = (int) (blockIdx.y % ch_per_e);
+        c0 = bounds[e] + ch * MT;
+        r1 = bounds[e + 1];
+    } else {
+        c0 = (int) blockIdx.y * MT;
+        r1 = ch_per_e;
+    }
     if (c0 >= r1) return;
     const int ntok = min(MT, r1 - c0);
     const int n0 = blockIdx.x * WR;
@@ -1323,18 +1347,785 @@ I8mCard i8m_card() {
 #endif
 }
 
+#if !defined(__HIPCC__)
+// Hopper (sm_90+) fast path: 2-stage double-buffered cp.async pipeline (L2::evict_first for single-chunk streaming
+// weights, L2::evict_normal when reused across activation chunks), direct cp.async activation staging (eliminating
+// live activation-prefetch registers), warp-local raw->decoded weight staging (1 CTA barrier/stage with DB_DEC=true),
+// 2D L2 CTA swizzling, and wide WR=128 tiles sized for H100's 228 KB SMEM.
+__host__ __device__ constexpr bool i8m_h100_type(int t) {
+    return t == 2 || t == 6 || t == 8 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23;
+}
+
+__device__ __forceinline__ uint64_t i8m_h100_w_policy(bool evict_first) {
+    uint64_t p = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (evict_first) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
+    else             asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;\n" : "=l"(p));
+#else
+    (void) evict_first;
+#endif
+    return p;
+}
+__device__ __forceinline__ void i8m_h100_cp16_w(uint32_t sa, const void* g, int n, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+                 :: "r"(sa), "l"(g), "r"(n), "l"(policy));
+#else
+    (void) sa; (void) g; (void) n; (void) policy;
+#endif
+}
+__device__ __forceinline__ void i8m_h100_cp16_x(uint32_t sa, const void* g, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(g), "r"(n));
+#else
+    (void) sa; (void) g; (void) n;
+#endif
+}
+template <int N>
+__device__ __forceinline__ void i8m_h100_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+__device__ __forceinline__ void i8m_h100_ldsm4(uint32_t (&r)[4], uint32_t sa) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(sa));
+#else
+    (void) r; (void) sa;
+#endif
+}
+
+template <int T, int NJ, int WR, bool DB_DEC>
+struct I8mH100Smem {
+    static constexpr int MT = 16 * NJ;
+    static constexpr int ND = DB_DEC ? 2 : 1;
+    static constexpr int HAS_MIN = i8_min_type(T) ? 1 : 0;
+    static constexpr bool Q6K = (T == 14);
+    static constexpr bool PK = HAS_MIN && !i8m_two(T);
+    // Q6_K stores float d at [0] + 16 int8 sub-block scales packed as 8 uint16_t at [1..4] (9 words/row, bank-free);
+    // PK types (Q4_K/Q5_K) pack {scale, min} x 8 + 4 pad (20 words/row); others store 8 scales + 1 pad (9 words/row).
+    static constexpr int LDS = Q6K ? 9 : PK ? 20 : 9;
+    static constexpr int XD_STR = 12;   // 8 floats/stage + 4 pad: 16B aligned & bank-conflict-free
+    static constexpr int RB = i8m_raw_bytes(T);
+    static constexpr int RW = (RB % 16 == 0) ? (RB / 4) : (RB % 8 == 0 ? ((RB + 8) / 4) : (((RB + 15) / 16 + 1) * 4));
+    static constexpr int NP = RW / 4;
+
+    static constexpr int o_w    = 0;
+    static constexpr int o_x    = o_w + ND * WR * I8M_LD;
+    static constexpr int o_ws   = o_x + 2 * MT * I8M_LD;
+    static constexpr int o_xd   = (o_ws + ND * WR * LDS + 3) / 4 * 4;
+    static constexpr int o_xs   = o_xd + 2 * MT * XD_STR;
+    static constexpr int o_raw  = o_xs + HAS_MIN * 2 * MT * XD_STR;
+    static constexpr int o_id   = o_raw + 2 * WR * RW;
+    static constexpr int o_from = o_id + MT;
+    static constexpr int total  = (o_from + MT + 3) / 4 * 4;
+    static constexpr size_t bytes = (size_t) total * 4;
+};
+
+template <int T, int WR, int NT, int LDS, int RW>
+__device__ __forceinline__ void i8m_h100_decode(
+    const uint32_t* __restrict__ s_raw_buf,
+    uint32_t* __restrict__ s_w_buf,
+    float* __restrict__ s_ws_buf,
+    const uint32_t (&kv)[4],
+    int wr, int r0, bool w_in, int raw_align_off)
+{
+    (void) kv;
+    constexpr int RT = NT / WR;
+    constexpr int PER = 8 / RT;
+    const uint8_t* const row_p = (const uint8_t*) (s_raw_buf + wr * RW) + raw_align_off;
+
+    if constexpr (T == 12) {
+        const uint4 sc4 = w_in ? *(const uint4*) row_p : make_uint4(0, 0, 0, 0);
+        const float d = i8_half(sc4.x), dmin = -i8_half(sc4.x >> 16);
+        auto get_sc_mn = [&](int ib, float& f0, float& mn) {
+            auto sb = [&](int j) -> uint32_t {
+                const int jw = j >> 2;
+                return ((jw == 0 ? sc4.y : jw == 1 ? sc4.z : sc4.w) >> (8 * (j & 3))) & 255u;
+            };
+            uint32_t sc, m;
+            if (ib < 4) { sc = sb(ib) & 63u; m = sb(ib + 4) & 63u; }
+            else { sc = (sb(ib + 4) & 15u) | ((sb(ib - 4) >> 6) << 4); m = (sb(ib + 4) >> 4) | ((sb(ib) >> 6) << 4); }
+            f0 = d * (float) sc;
+            mn = dmin * (float) m;
+        };
+        if constexpr (RT == 4) {
+            const int g = r0;
+            const uint4* qp = (const uint4*) (row_p + 16 + 32 * g);
+            const uint4 v0 = w_in ? qp[0] : make_uint4(0, 0, 0, 0);
+            const uint4 v1 = w_in ? qp[1] : make_uint4(0, 0, 0, 0);
+            uint4* dst0 = (uint4*) (s_w_buf + wr * I8M_LD + (2 * g) * 8);
+            dst0[0] = make_uint4(v0.x & 0x0F0F0F0Fu, v0.y & 0x0F0F0F0Fu, v0.z & 0x0F0F0F0Fu, v0.w & 0x0F0F0F0Fu);
+            dst0[1] = make_uint4(v1.x & 0x0F0F0F0Fu, v1.y & 0x0F0F0F0Fu, v1.z & 0x0F0F0F0Fu, v1.w & 0x0F0F0F0Fu);
+            uint4* dst1 = (uint4*) (s_w_buf + wr * I8M_LD + (2 * g + 1) * 8);
+            dst1[0] = make_uint4((v0.x >> 4) & 0x0F0F0F0Fu, (v0.y >> 4) & 0x0F0F0F0Fu, (v0.z >> 4) & 0x0F0F0F0Fu, (v0.w >> 4) & 0x0F0F0F0Fu);
+            dst1[1] = make_uint4((v1.x >> 4) & 0x0F0F0F0Fu, (v1.y >> 4) & 0x0F0F0F0Fu, (v1.z >> 4) & 0x0F0F0F0Fu, (v1.w >> 4) & 0x0F0F0F0Fu);
+            float f0, mn0, f1, mn1;
+            get_sc_mn(2 * g, f0, mn0);
+            get_sc_mn(2 * g + 1, f1, mn1);
+            *(float4*) (s_ws_buf + wr * LDS + 4 * g) = make_float4(f0, mn0, f1, mn1);
+        } else {
+            const int ib = r0;
+            const uint4* qp = (const uint4*) (row_p + 16 + 32 * (ib >> 1));
+            const uint4 v0 = w_in ? qp[0] : make_uint4(0, 0, 0, 0);
+            const uint4 v1 = w_in ? qp[1] : make_uint4(0, 0, 0, 0);
+            const int sh = 4 * (ib & 1);
+            uint4* dst = (uint4*) (s_w_buf + wr * I8M_LD + ib * 8);
+            dst[0] = make_uint4((v0.x >> sh) & 0x0F0F0F0Fu, (v0.y >> sh) & 0x0F0F0F0Fu, (v0.z >> sh) & 0x0F0F0F0Fu, (v0.w >> sh) & 0x0F0F0F0Fu);
+            dst[1] = make_uint4((v1.x >> sh) & 0x0F0F0F0Fu, (v1.y >> sh) & 0x0F0F0F0Fu, (v1.z >> sh) & 0x0F0F0F0Fu, (v1.w >> sh) & 0x0F0F0F0Fu);
+            float f0, mn0;
+            get_sc_mn(ib, f0, mn0);
+            *(float2*) (s_ws_buf + wr * LDS + 2 * ib) = make_float2(f0, mn0);
+        }
+    } else if constexpr (T == 13) {
+        if constexpr (RT == 4) {
+            const int g = r0, ib0 = 2 * g, ib1 = 2 * g + 1;
+            const uint4* qp = (const uint4*) (row_p + 48 + 32 * g);
+            const uint4* hp = (const uint4*) (row_p + 16);
+            uint4* dst0 = (uint4*) (s_w_buf + wr * I8M_LD + ib0 * 8);
+            uint4* dst1 = (uint4*) (s_w_buf + wr * I8M_LD + ib1 * 8);
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint4 v = w_in ? qp[half] : make_uint4(0, 0, 0, 0);
+                const uint4 qh = w_in ? hp[half] : make_uint4(0, 0, 0, 0);
+                dst0[half] = make_uint4(
+                    (v.x & 0x0F0F0F0Fu) | (((qh.x >> ib0) & 0x01010101u) << 4),
+                    (v.y & 0x0F0F0F0Fu) | (((qh.y >> ib0) & 0x01010101u) << 4),
+                    (v.z & 0x0F0F0F0Fu) | (((qh.z >> ib0) & 0x01010101u) << 4),
+                    (v.w & 0x0F0F0F0Fu) | (((qh.w >> ib0) & 0x01010101u) << 4));
+                dst1[half] = make_uint4(
+                    ((v.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> ib1) & 0x01010101u) << 4),
+                    ((v.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> ib1) & 0x01010101u) << 4),
+                    ((v.z >> 4) & 0x0F0F0F0Fu) | (((qh.z >> ib1) & 0x01010101u) << 4),
+                    ((v.w >> 4) & 0x0F0F0F0Fu) | (((qh.w >> ib1) & 0x01010101u) << 4));
+            }
+            const uint4 sc4 = w_in ? *(const uint4*) row_p : make_uint4(0, 0, 0, 0);
+            const float d = i8_half(sc4.x), dmin = -i8_half(sc4.x >> 16);
+            auto get_sc_mn = [&](int ib, float& f0, float& mn) {
+                auto sb = [&](int j) -> uint32_t {
+                    const int jw = j >> 2;
+                    return ((jw == 0 ? sc4.y : jw == 1 ? sc4.z : sc4.w) >> (8 * (j & 3))) & 255u;
+                };
+                uint32_t sc, m;
+                if (ib < 4) { sc = sb(ib) & 63u; m = sb(ib + 4) & 63u; }
+                else { sc = (sb(ib + 4) & 15u) | ((sb(ib - 4) >> 6) << 4); m = (sb(ib + 4) >> 4) | ((sb(ib) >> 6) << 4); }
+                f0 = d * (float) sc;
+                mn = dmin * (float) m;
+            };
+            float f0, mn0, f1, mn1;
+            get_sc_mn(ib0, f0, mn0);
+            get_sc_mn(ib1, f1, mn1);
+            *(float4*) (s_ws_buf + wr * LDS + 4 * g) = make_float4(f0, mn0, f1, mn1);
+        } else {
+            const int ib = r0, sh = 4 * (ib & 1);
+            const uint4* qp = (const uint4*) (row_p + 48 + 32 * (ib >> 1));
+            const uint4* hp = (const uint4*) (row_p + 16);
+            uint4* dst = (uint4*) (s_w_buf + wr * I8M_LD + ib * 8);
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const uint4 v = w_in ? qp[half] : make_uint4(0, 0, 0, 0);
+                const uint4 qh = w_in ? hp[half] : make_uint4(0, 0, 0, 0);
+                dst[half] = make_uint4(
+                    ((v.x >> sh) & 0x0F0F0F0Fu) | (((qh.x >> ib) & 0x01010101u) << 4),
+                    ((v.y >> sh) & 0x0F0F0F0Fu) | (((qh.y >> ib) & 0x01010101u) << 4),
+                    ((v.z >> sh) & 0x0F0F0F0Fu) | (((qh.z >> ib) & 0x01010101u) << 4),
+                    ((v.w >> sh) & 0x0F0F0F0Fu) | (((qh.w >> ib) & 0x01010101u) << 4));
+            }
+            const uint4 sc4 = w_in ? *(const uint4*) row_p : make_uint4(0, 0, 0, 0);
+            const float d = i8_half(sc4.x), dmin = -i8_half(sc4.x >> 16);
+            auto sb = [&](int j) -> uint32_t {
+                const int jw = j >> 2;
+                return ((jw == 0 ? sc4.y : jw == 1 ? sc4.z : sc4.w) >> (8 * (j & 3))) & 255u;
+            };
+            uint32_t sc, m;
+            if (ib < 4) { sc = sb(ib) & 63u; m = sb(ib + 4) & 63u; }
+            else { sc = (sb(ib + 4) & 15u) | ((sb(ib - 4) >> 6) << 4); m = (sb(ib + 4) >> 4) | ((sb(ib) >> 6) << 4); }
+            *(float2*) (s_ws_buf + wr * LDS + 2 * ib) = make_float2(d * (float) sc, dmin * (float) m);
+        }
+    } else if constexpr (T == 8) {
+        if constexpr (RT == 4) {
+            const int g = r0;
+            const uint32_t* p = (const uint32_t*) (row_p + 68 * g);
+            uint32_t w[9];
+#pragma unroll
+            for (int k = 0; k < 9; ++k) w[k] = w_in ? p[k] : 0u;
+            uint4* dst0 = (uint4*) (s_w_buf + wr * I8M_LD + (2 * g) * 8);
+            dst0[0] = make_uint4(__byte_perm(w[0], w[1], 0x5432), __byte_perm(w[1], w[2], 0x5432),
+                                 __byte_perm(w[2], w[3], 0x5432), __byte_perm(w[3], w[4], 0x5432));
+            dst0[1] = make_uint4(__byte_perm(w[4], w[5], 0x5432), __byte_perm(w[5], w[6], 0x5432),
+                                 __byte_perm(w[6], w[7], 0x5432), __byte_perm(w[7], w[8], 0x5432));
+            uint4* dst1 = (uint4*) (s_w_buf + wr * I8M_LD + (2 * g + 1) * 8);
+            dst1[0] = w_in ? make_uint4(p[9], p[10], p[11], p[12]) : make_uint4(0, 0, 0, 0);
+            dst1[1] = w_in ? make_uint4(p[13], p[14], p[15], p[16]) : make_uint4(0, 0, 0, 0);
+            s_ws_buf[wr * LDS + 2 * g] = w_in ? i8_half(w[0]) : 0.f;
+            s_ws_buf[wr * LDS + 2 * g + 1] = w_in ? i8_half(w[8] >> 16) : 0.f;
+        } else {
+            const int ib = r0, g = ib >> 1;
+            const uint32_t* p = (const uint32_t*) (row_p + 68 * g);
+            uint4* dst = (uint4*) (s_w_buf + wr * I8M_LD + ib * 8);
+            if ((ib & 1) == 0) {
+                uint32_t w[9];
+#pragma unroll
+                for (int k = 0; k < 9; ++k) w[k] = w_in ? p[k] : 0u;
+                dst[0] = make_uint4(__byte_perm(w[0], w[1], 0x5432), __byte_perm(w[1], w[2], 0x5432),
+                                    __byte_perm(w[2], w[3], 0x5432), __byte_perm(w[3], w[4], 0x5432));
+                dst[1] = make_uint4(__byte_perm(w[4], w[5], 0x5432), __byte_perm(w[5], w[6], 0x5432),
+                                    __byte_perm(w[6], w[7], 0x5432), __byte_perm(w[7], w[8], 0x5432));
+                s_ws_buf[wr * LDS + ib] = w_in ? i8_half(w[0]) : 0.f;
+            } else {
+                dst[0] = w_in ? make_uint4(p[9], p[10], p[11], p[12]) : make_uint4(0, 0, 0, 0);
+                dst[1] = w_in ? make_uint4(p[13], p[14], p[15], p[16]) : make_uint4(0, 0, 0, 0);
+                s_ws_buf[wr * LDS + ib] = w_in ? i8_half(p[8] >> 16) : 0.f;
+            }
+        }
+    } else if constexpr (T == 14) {
+        auto ld4 = [&](const uint8_t* p, uint32_t (&out)[4]) {
+            const uint32_t sh = (uint32_t) ((uintptr_t) p & 3u) * 8u;
+            const uint32_t* b = (const uint32_t*) (p - (sh >> 3));
+            const uint32_t w0 = b[0], w1 = b[1], w2 = b[2], w3 = b[3];
+            const uint32_t w4 = sh ? *(const uint16_t*) (b + 4) : 0u;
+            out[0] = __funnelshift_r(w0, w1, sh);
+            out[1] = __funnelshift_r(w1, w2, sh);
+            out[2] = __funnelshift_r(w2, w3, sh);
+            out[3] = __funnelshift_r(w3, w4, sh);
+        };
+        if (r0 == 0) s_ws_buf[wr * LDS + 0] = w_in ? i8_half(*(const uint16_t*) (row_p + 208)) : 0.f;
+        if constexpr (RT == 4) {
+            const int h = r0 >> 1, k0 = r0 & 1;
+            const int ib0 = 4 * h + k0, ib1 = ib0 + 2;
+            const int sh_hi0 = 2 * k0, sh_hi1 = 2 * (k0 + 2);
+            uint4* d0 = (uint4*) (s_w_buf + wr * I8M_LD + ib0 * 8);
+            uint4* d1 = (uint4*) (s_w_buf + wr * I8M_LD + ib1 * 8);
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                uint32_t lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
+                if (w_in) {
+                    ld4(row_p + 64 * h + 32 * k0 + 16 * half, lo);
+                    ld4(row_p + 128 + 32 * h + 16 * half, hi);
+                }
+                uint32_t q[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t v0 = (lo[k] & 0x0F0F0F0Fu) | (((hi[k] >> sh_hi0) & 0x03030303u) << 4);
+                    q[k] = ((v0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                }
+                d0[half] = make_uint4(q[0], q[1], q[2], q[3]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t v1 = ((lo[k] >> 4) & 0x0F0F0F0Fu) | (((hi[k] >> sh_hi1) & 0x03030303u) << 4);
+                    q[k] = ((v1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                }
+                d1[half] = make_uint4(q[0], q[1], q[2], q[3]);
+            }
+            uint16_t* sc16 = (uint16_t*) (s_ws_buf + wr * LDS + 1);
+            sc16[ib0] = w_in ? *(const uint16_t*) (row_p + 192 + 2 * ib0) : 0u;
+            sc16[ib1] = w_in ? *(const uint16_t*) (row_p + 192 + 2 * ib1) : 0u;
+        } else {
+            const int ib = r0, h = ib >> 2, k4 = ib & 3;
+            const int sh_lo = 4 * (k4 >> 1), sh_hi = 2 * k4;
+            uint4* d0 = (uint4*) (s_w_buf + wr * I8M_LD + ib * 8);
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                uint32_t lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
+                if (w_in) {
+                    ld4(row_p + 64 * h + 32 * (k4 & 1) + 16 * half, lo);
+                    ld4(row_p + 128 + 32 * h + 16 * half, hi);
+                }
+                uint32_t q[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t v = ((lo[k] >> sh_lo) & 0x0F0F0F0Fu) | (((hi[k] >> sh_hi) & 0x03030303u) << 4);
+                    q[k] = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                }
+                d0[half] = make_uint4(q[0], q[1], q[2], q[3]);
+            }
+            uint16_t* sc16 = (uint16_t*) (s_ws_buf + wr * LDS + 1);
+            sc16[ib] = w_in ? *(const uint16_t*) (row_p + 192 + 2 * ib) : 0u;
+        }
+    } else if constexpr (T == 23) {
+        const uint2 dh_sl = w_in ? *(const uint2*) row_p : make_uint2(0u, 0u);
+        const uint32_t w_dh = dh_sl.x, w_sl = dh_sl.y;
+        const float d = i8_half(w_dh);
+#pragma unroll
+        for (int part = 0; part < PER; ++part) {
+            const int ib = PER * r0 + part;
+            const uint2* qp2 = (const uint2*) (row_p + 8 + 16 * ib);
+            const uint2 p0 = w_in ? qp2[0] : make_uint2(0u, 0u);
+            const uint2 p1 = w_in ? qp2[1] : make_uint2(0u, 0u);
+            uint32_t q[8];
+            i8_table16(p0.x, kv, q[0], q[4]);
+            i8_table16(p0.y, kv, q[1], q[5]);
+            i8_table16(p1.x, kv, q[2], q[6]);
+            i8_table16(p1.y, kv, q[3], q[7]);
+            uint4* dst = (uint4*) (s_w_buf + wr * I8M_LD + ib * 8);
+            dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+            dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            const int ls = (int) (((w_sl >> (4 * (ib & 1) + 8 * (ib >> 1))) & 15u) | (((w_dh >> (16 + 2 * ib)) & 3u) << 4));
+            s_ws_buf[wr * LDS + ib] = w_in ? d * (float) (ls - 32) : 0.f;
+        }
+    } else if constexpr (T == 2 || T == 20) {
+        auto dec_ib = [&](int ib) {
+            const int g = ib >> 1;
+            const uint32_t* p = (const uint32_t*) (row_p + 36 * g);
+            uint32_t q4[4], d_bits;
+            if ((ib & 1) == 0) {
+                const uint32_t w0 = w_in ? p[0] : 0u, w1 = w_in ? p[1] : 0u, w2 = w_in ? p[2] : 0u,
+                               w3 = w_in ? p[3] : 0u, w4 = w_in ? p[4] : 0u;
+                d_bits = w0;
+                q4[0] = __byte_perm(w0, w1, 0x5432);
+                q4[1] = __byte_perm(w1, w2, 0x5432);
+                q4[2] = __byte_perm(w2, w3, 0x5432);
+                q4[3] = __byte_perm(w3, w4, 0x5432);
+            } else {
+                d_bits = w_in ? (p[4] >> 16) : 0u;
+                q4[0] = w_in ? p[5] : 0u;
+                q4[1] = w_in ? p[6] : 0u;
+                q4[2] = w_in ? p[7] : 0u;
+                q4[3] = w_in ? p[8] : 0u;
+            }
+            uint32_t q[8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) i8_table16(q4[k], kv, q[k], q[4 + k]);
+            uint4* dst = (uint4*) (s_w_buf + wr * I8M_LD + ib * 8);
+            dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+            dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            s_ws_buf[wr * LDS + ib] = w_in ? i8_half(d_bits) : 0.f;
+        };
+#pragma unroll
+        for (int part = 0; part < PER; ++part) dec_ib(PER * r0 + part);
+    } else if constexpr (T == 6) {
+        auto dec_ib = [&](int ib) {
+            const int g = ib >> 1;
+            const uint32_t* p = (const uint32_t*) (row_p + 44 * g);
+            uint32_t q4[4], qh, d_bits;
+            if ((ib & 1) == 0) {
+                const uint32_t w0 = w_in ? p[0] : 0u, w1 = w_in ? p[1] : 0u, w2 = w_in ? p[2] : 0u,
+                               w3 = w_in ? p[3] : 0u, w4 = w_in ? p[4] : 0u, w5 = w_in ? p[5] : 0u;
+                d_bits = w0;
+                qh    = __byte_perm(w0, w1, 0x5432);
+                q4[0] = __byte_perm(w1, w2, 0x5432);
+                q4[1] = __byte_perm(w2, w3, 0x5432);
+                q4[2] = __byte_perm(w3, w4, 0x5432);
+                q4[3] = __byte_perm(w4, w5, 0x5432);
+            } else {
+                d_bits = w_in ? (p[5] >> 16) : 0u;
+                qh = w_in ? p[6] : 0u;
+                q4[0] = w_in ? p[7] : 0u;
+                q4[1] = w_in ? p[8] : 0u;
+                q4[2] = w_in ? p[9] : 0u;
+                q4[3] = w_in ? p[10] : 0u;
+            }
+            uint32_t q[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t bl = ((((qh >> (4 * j)) & 15u) * 0x00204081u) & 0x01010101u) << 4;
+                const uint32_t bh = ((((qh >> (16 + 4 * j)) & 15u) * 0x00204081u) & 0x01010101u) << 4;
+                q[j]     = ((((q4[j] & 0x0F0F0F0Fu) | bl) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+                q[4 + j] = (((((q4[j] >> 4) & 0x0F0F0F0Fu) | bh) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+            }
+            uint4* dst = (uint4*) (s_w_buf + wr * I8M_LD + ib * 8);
+            dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+            dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            s_ws_buf[wr * LDS + ib] = w_in ? i8_half(d_bits) : 0.f;
+        };
+#pragma unroll
+        for (int part = 0; part < PER; ++part) dec_ib(PER * r0 + part);
+    }
+}
+
+template <int T, int NJ, int WR, int NT, int NA, bool DB_DEC>
+__global__ void __launch_bounds__(NT) i8m_h100_kernel(
+    const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
+    const uint8_t* __restrict__ X, const float* __restrict__ XD, const float* __restrict__ XS,
+    const int32_t* __restrict__ bounds, int ch_per_e, int grid_n, int32_t single_rows,
+    const int32_t* __restrict__ ids, const int32_t* __restrict__ from, const long long* __restrict__ at,
+    float* __restrict__ Y, long long ldy)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    using SM = I8mH100Smem<T, NJ, WR, DB_DEC>;
+    constexpr int MT = SM::MT, LDS = SM::LDS, XD_STR = SM::XD_STR, RW = SM::RW, NP = SM::NP, RB = SM::RB;
+    constexpr int RG = WR / (16 * NA), CG = NT / 32 / RG, NJW = 2 * NJ / CG;
+    constexpr int RT = NT / WR;
+    static_assert(MT * 16 >= NT && (MT * 16) % NT == 0, "activation staging covers MT rows evenly");
+    static_assert(RT == 4 || RT == 8, "each weight row owned by 4 or 8 threads within one warp");
+    constexpr bool HAS_MIN = i8_min_type(T);
+    constexpr bool Q6K = (T == 14);
+    constexpr int SWIZ = 8;
+
+    const int e = (int) blockIdx.y;
+    const int bpg = SWIZ * ch_per_e;
+    const int grp = (int) blockIdx.x / bpg;
+    const int rem = (int) blockIdx.x - grp * bpg;
+    const int gn = min(SWIZ, grid_n - grp * SWIZ);
+    const int n_tile = grp * SWIZ + (rem % gn);
+    const int ch = rem / gn;
+
+    const int c0 = (bounds ? bounds[e] : 0) + ch * MT;
+    const int r1 = bounds ? bounds[e + 1] : single_rows;
+    if (c0 >= r1) return;
+    const int ntok = min(MT, r1 - c0);
+    const int n0 = n_tile * WR;
+    const int tid = threadIdx.x;
+    const uint8_t* const mat = W + (at ? (size_t) at[e] : (size_t) e * mat_bytes);
+
+    extern __shared__ uint4 i8m_h100_dyn[];
+    uint32_t* const smem = (uint32_t*) i8m_h100_dyn;
+    const uint32_t sbase = (uint32_t) __cvta_generic_to_shared(smem);
+
+    int* const s_id = (int*) (smem + SM::o_id);
+    int* const s_from = (int*) (smem + SM::o_from);
+    for (int i = tid; i < MT; i += NT) {
+        s_id[i] = i < ntok ? (ids ? ids[c0 + i] : c0 + i) : -1;
+        s_from[i] = i < ntok ? (from ? from[c0 + i] : c0 + i) : 0;
+    }
+    uint32_t kv[4] = {0, 0, 0, 0};
+    if constexpr (T == 20 || T == 23) {
+        const uint32_t* t = (const uint32_t*) kvalues_iq4nl;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) kv[i] = t[i];
+    } else if constexpr (T == 2) {
+        kv[0] = 0xFBFAF9F8u; kv[1] = 0xFFFEFDFCu; kv[2] = 0x03020100u; kv[3] = 0x07060504u;
+    }
+    __syncthreads();
+
+    const int wr = tid / RT, r0 = tid % RT;
+    const bool w_in = n0 + wr < n_out;
+    const uint8_t* const w_row_ptr = mat + (w_in ? (size_t) (n0 + wr) * row_bytes : 0);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tg = lane & 3;
+    const int i0 = (warp % RG) * 16 * NA, jp = warp / RG;
+
+    float acc[NA][NJW][4];
+#pragma unroll
+    for (int a = 0; a < NA; ++a)
+#pragma unroll
+        for (int n = 0; n < NJW; ++n)
+#pragma unroll
+            for (int l = 0; l < 4; ++l) acc[a][n][l] = 0.0f;
+
+    const uint64_t w_pol = i8m_h100_w_policy(ch_per_e == 1);
+    const int k_blks = K >> 5;
+
+    const auto fetch_raw = [&](int S, int buf) {
+        const uint32_t dst_row = sbase + (uint32_t) ((SM::o_raw + (buf * WR + wr) * RW) * 4);
+        if constexpr (RB % 16 == 0) {
+            const uint8_t* const src = w_row_ptr + (size_t) S * RB;
+#pragma unroll
+            for (int c = r0; c < NP; c += RT) {
+                i8m_h100_cp16_w(dst_row + (uint32_t) (c * 16), src + 16 * c, w_in ? 16 : 0, w_pol);
+            }
+        } else {
+            const uint8_t* const mat_end = mat + (size_t) n_out * row_bytes;
+            const uint8_t* const dummy_g = (const uint8_t*) ((uintptr_t) mat & ~(uintptr_t) 15);
+            const uint8_t* const at_p = w_row_ptr + (size_t) S * RB;
+            const uint8_t* const base_p = (const uint8_t*) ((uintptr_t) at_p & ~(uintptr_t) 15);
+#pragma unroll
+            for (int c = r0; c < NP; c += RT) {
+                const uint8_t* const pc = base_p + 16 * c;
+                const bool ok = w_in && pc < at_p + RB;
+                const int nbytes = !ok ? 0 : (mat_end - pc < 16 ? (int) (mat_end - pc) : 16);
+                i8m_h100_cp16_w(dst_row + (uint32_t) (c * 16), ok ? pc : dummy_g, nbytes, w_pol);
+            }
+        }
+    };
+
+    const auto fetch_x = [&](int S, int buf) {
+        const uint32_t sx_sa = sbase + (uint32_t) ((SM::o_x + buf * MT * I8M_LD) * 4);
+        const size_t x_off = (size_t) S * 256 + (tid & 15) * 16;
+        constexpr int NX = MT * 16 / NT;
+#pragma unroll
+        for (int n = 0; n < NX; ++n) {
+            const int tok = (NT / 16) * n + (tid >> 4);
+            const bool ok = tok < ntok;
+            const int xr_idx = s_from[tok];
+            i8m_h100_cp16_x(sx_sa + (uint32_t) ((tok * I8M_LD + (tid & 15) * 4) * 4),
+                            ok ? (X + (size_t) xr_idx * K + x_off) : X, ok ? 16 : 0);
+        }
+        const uint32_t sxd_sa = sbase + (uint32_t) ((SM::o_xd + buf * MT * XD_STR) * 4);
+        const uint32_t sxs_sa = sbase + (uint32_t) ((SM::o_xs + buf * MT * XD_STR) * 4);
+        const size_t sc_off = (size_t) S * 8 + (tid & 1) * 4;
+        for (int i = tid; i < MT * 2; i += NT) {
+            const int tok = i >> 1, half = i & 1;
+            const bool ok = tok < ntok;
+            const int sr_idx = s_from[tok];
+            const size_t idx = (size_t) sr_idx * k_blks + sc_off;
+            i8m_h100_cp16_x(sxd_sa + (uint32_t) ((tok * XD_STR + half * 4) * 4), ok ? (XD + idx) : XD, ok ? 16 : 0);
+            if constexpr (HAS_MIN) {
+                i8m_h100_cp16_x(sxs_sa + (uint32_t) ((tok * XD_STR + half * 4) * 4), ok ? (XS + idx) : XS, ok ? 16 : 0);
+            }
+        }
+    };
+
+    const auto multiply = [&](int b, auto full_tag) {
+        constexpr bool FULL = decltype(full_tag)::value;
+        const int db = DB_DEC ? b : 0;
+        const uint32_t a_lane_off = (uint32_t) (((i0 + ((lane >> 3) & 1) * 8 + (lane & 7)) * I8M_LD + (lane >> 4) * 4) * 4);
+        const uint32_t b_lane_off = (uint32_t) (((8 * jp + (lane & 7)) * I8M_LD + (lane >> 4) * 8 + ((lane >> 3) & 1) * 4) * 4);
+        const uint32_t a_base = sbase + (uint32_t) ((SM::o_w + db * WR * I8M_LD) * 4) + a_lane_off;
+        const uint32_t b_base = sbase + (uint32_t) ((SM::o_x + b * MT * I8M_LD) * 4) + b_lane_off;
+        const float* const sa = (const float*) (smem + SM::o_ws + db * WR * LDS + (i0 + g) * LDS);
+        const float* const s_xd = (const float*) (smem + SM::o_xd + b * MT * XD_STR);
+        const float* const s_xs = (const float*) (smem + SM::o_xs + b * MT * XD_STR);
+        (void) s_xs;
+
+        if constexpr (Q6K) {
+            float d0[NA], d1[NA];
+#pragma unroll
+            for (int a = 0; a < NA; ++a) {
+                d0[a] = sa[16 * a * LDS];
+                d1[a] = sa[(16 * a + 8) * LDS];
+            }
+#pragma unroll 1
+            for (int kb = 0; kb < 8; kb += 2) {
+                uint32_t B[NJW][4];
+#pragma unroll
+                for (int n = 0; n < NJW; ++n) {
+                    if constexpr (!FULL) { if (8 * (CG * n + jp) >= ntok) break; }
+                    i8m_h100_ldsm4(B[n], b_base + (uint32_t) ((8 * CG * n * I8M_LD + kb * 8) * 4));
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t A[NA][4];
+                    uint32_t sc_pk[NA];
+#pragma unroll
+                    for (int a = 0; a < NA; ++a) {
+                        i8m_h100_ldsm4(A[a], a_base + (uint32_t) ((16 * a * I8M_LD + (kb + h) * 8) * 4));
+                        const uint32_t sc0 = ((const uint16_t*) (sa + 16 * a * LDS + 1))[kb + h];
+                        const uint32_t sc1 = ((const uint16_t*) (sa + (16 * a + 8) * LDS + 1))[kb + h];
+                        sc_pk[a] = sc0 | (sc1 << 16);
+                    }
+#pragma unroll
+                    for (int n = 0; n < NJW; ++n) {
+                        const int j0 = 8 * (CG * n + jp);
+                        if constexpr (!FULL) { if (j0 >= ntok) break; }
+                        const float x0 = s_xd[(j0 + 2 * tg) * XD_STR + kb + h];
+                        const float x1 = s_xd[(j0 + 2 * tg + 1) * XD_STR + kb + h];
+#pragma unroll
+                        for (int a = 0; a < NA; ++a) {
+                            const uint32_t sc = sc_pk[a];
+                            const int s0a = (int) (int8_t) (sc & 255u), s0b = (int) (int8_t) ((sc >> 8) & 255u);
+                            const int s1a = (int) (int8_t) ((sc >> 16) & 255u), s1b = (int) (int8_t) (sc >> 24);
+                            int c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
+                            i8m_mma16(c0, A[a][0], A[a][1], B[n][2 * h]);
+                            i8m_mma16(c1, A[a][2], A[a][3], B[n][2 * h + 1]);
+                            acc[a][n][0] = fmaf((float) (c0[0] * s0a + c1[0] * s0b), d0[a] * x0, acc[a][n][0]);
+                            acc[a][n][1] = fmaf((float) (c0[1] * s0a + c1[1] * s0b), d0[a] * x1, acc[a][n][1]);
+                            acc[a][n][2] = fmaf((float) (c0[2] * s1a + c1[2] * s1b), d1[a] * x0, acc[a][n][2]);
+                            acc[a][n][3] = fmaf((float) (c0[3] * s1a + c1[3] * s1b), d1[a] * x1, acc[a][n][3]);
+                        }
+                    }
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (int kb = 0; kb < 8; kb += 2) {
+                uint32_t B[NJW][4];
+                float2 xd0[NJW], xd1[NJW];
+                float2 xs0[HAS_MIN ? NJW : 1], xs1[HAS_MIN ? NJW : 1];
+                (void) xs0; (void) xs1;
+#pragma unroll
+                for (int n = 0; n < NJW; ++n) {
+                    const int j0 = 8 * (CG * n + jp);
+                    if constexpr (!FULL) { if (j0 >= ntok) break; }
+                    i8m_h100_ldsm4(B[n], b_base + (uint32_t) ((8 * CG * n * I8M_LD + kb * 8) * 4));
+                    xd0[n] = *(const float2*) (s_xd + (j0 + 2 * tg) * XD_STR + kb);
+                    xd1[n] = *(const float2*) (s_xd + (j0 + 2 * tg + 1) * XD_STR + kb);
+                    if constexpr (HAS_MIN) {
+                        xs0[n] = *(const float2*) (s_xs + (j0 + 2 * tg) * XD_STR + kb);
+                        xs1[n] = *(const float2*) (s_xs + (j0 + 2 * tg + 1) * XD_STR + kb);
+                    }
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t A[NA][4];
+                    float w0[NA], w1[NA], m0[NA], m1[NA];
+#pragma unroll
+                    for (int a = 0; a < NA; ++a) {
+                        i8m_h100_ldsm4(A[a], a_base + (uint32_t) ((16 * a * I8M_LD + (kb + h) * 8) * 4));
+                        if constexpr (SM::PK) {
+                            const float2 v0 = *(const float2*) (sa + 16 * a * LDS + 2 * (kb + h));
+                            const float2 v1 = *(const float2*) (sa + (16 * a + 8) * LDS + 2 * (kb + h));
+                            w0[a] = v0.x; m0[a] = v0.y; w1[a] = v1.x; m1[a] = v1.y;
+                        } else {
+                            w0[a] = sa[16 * a * LDS + kb + h];
+                            w1[a] = sa[(16 * a + 8) * LDS + kb + h];
+                            m0[a] = m1[a] = 0.f;
+                        }
+                    }
+#pragma unroll
+                    for (int n = 0; n < NJW; ++n) {
+                        if constexpr (!FULL) { if (8 * (CG * n + jp) >= ntok) break; }
+                        const float x0 = h == 0 ? xd0[n].x : xd0[n].y;
+                        const float x1 = h == 0 ? xd1[n].x : xd1[n].y;
+#pragma unroll
+                        for (int a = 0; a < NA; ++a) {
+                            int c[4] = {0, 0, 0, 0};
+                            i8m_mma32(c, A[a][0], A[a][1], A[a][2], A[a][3], B[n][2 * h], B[n][2 * h + 1]);
+                            acc[a][n][0] = fmaf((float) c[0], w0[a] * x0, acc[a][n][0]);
+                            acc[a][n][1] = fmaf((float) c[1], w0[a] * x1, acc[a][n][1]);
+                            acc[a][n][2] = fmaf((float) c[2], w1[a] * x0, acc[a][n][2]);
+                            acc[a][n][3] = fmaf((float) c[3], w1[a] * x1, acc[a][n][3]);
+                            if constexpr (HAS_MIN) {
+                                const float s0 = h == 0 ? xs0[n].x : xs0[n].y;
+                                const float s1 = h == 0 ? xs1[n].x : xs1[n].y;
+                                acc[a][n][0] = fmaf(m0[a], s0, acc[a][n][0]);
+                                acc[a][n][1] = fmaf(m0[a], s1, acc[a][n][1]);
+                                acc[a][n][2] = fmaf(m1[a], s0, acc[a][n][2]);
+                                acc[a][n][3] = fmaf(m1[a], s1, acc[a][n][3]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const bool is_full = (8 * (CG * (NJW - 1) + jp) < ntok);
+    (void) is_full;
+    const int stages = K >> 8;
+    fetch_raw(0, 0);
+    fetch_x(0, 0);
+    i8m_cp_commit();
+    if (stages > 1) {
+        fetch_raw(1, 1);
+        i8m_cp_commit();
+    }
+
+    for (int S = 0; S < stages; ++S) {
+        const int b = S & 1, nb = b ^ 1;
+        const int db = DB_DEC ? b : 0;
+        if (S + 1 < stages) i8m_h100_cp_wait<1>();
+        else i8m_h100_cp_wait<0>();
+        if constexpr (!DB_DEC) __syncthreads();
+        else __syncwarp();
+        const int raw_align = (RB % 16 == 0) ? 0 : (int) ((uintptr_t) (w_row_ptr + (size_t) S * RB) & 15u);
+        i8m_h100_decode<T, WR, NT, LDS, RW>(
+            smem + SM::o_raw + b * WR * RW,
+            smem + SM::o_w + db * WR * I8M_LD,
+            (float*) (smem + SM::o_ws + db * WR * LDS),
+            kv, wr, r0, w_in, raw_align);
+        __syncthreads();
+        if (S + 1 < stages) { fetch_x(S + 1, nb); i8m_cp_commit(); }
+        if (S + 2 < stages) { fetch_raw(S + 2, b); i8m_cp_commit(); }
+        if constexpr (Q6K) multiply(b, std::false_type{});
+        else if (is_full) multiply(b, std::true_type{});
+        else multiply(b, std::false_type{});
+    }
+
+#pragma unroll
+    for (int n = 0; n < NJW; ++n) {
+        const int j0 = 8 * (CG * n + jp);
+        if (j0 >= ntok) break;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int id = s_id[j0 + 2 * tg + l];
+            if (id < 0) continue;
+            float* out = Y + (size_t) id * (size_t) ldy;
+#pragma unroll
+            for (int a = 0; a < NA; ++a) {
+                const int ia = n0 + i0 + 16 * a + g;
+                if (ia < n_out) out[ia] = acc[a][n][l];
+                if (ia + 8 < n_out) out[ia + 8] = acc[a][n][2 + l];
+            }
+        }
+    }
+#else
+    (void) W; (void) mat_bytes; (void) row_bytes; (void) n_out; (void) K;
+    (void) X; (void) XD; (void) XS; (void) bounds; (void) ch_per_e; (void) grid_n; (void) single_rows;
+    (void) ids; (void) from; (void) at; (void) Y; (void) ldy;
+#endif
+}
+
+template <int T, int NJ, int WR, int NT, int NA, bool DB_DEC>
+bool i8m_h100_launch(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes,
+                     int n_out, int K, const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds,
+                     int n_mats, int ch, int grid_n, int32_t single_rows, const int32_t* ids, const int32_t* from,
+                     const long long* at, float* Y, long long ldy) {
+    constexpr size_t bytes = I8mH100Smem<T, NJ, WR, DB_DEC>::bytes;
+    if (bytes > card.shared) return false;
+    const long long gx = (long long) grid_n * (long long) ch;
+    if (gx <= 0 || gx > 0x7fffffffLL) return false;
+    static bool attr[64];
+    if (!attr[dev]) {
+        if (cudaFuncSetAttribute(i8m_h100_kernel<T, NJ, WR, NT, NA, DB_DEC>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        attr[dev] = true;
+    }
+    const dim3 grid((unsigned) gx, (unsigned) n_mats);
+    i8m_h100_kernel<T, NJ, WR, NT, NA, DB_DEC><<<grid, NT, bytes, s>>>(
+        W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch, grid_n, single_rows, ids, from, at, Y, ldy);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+template <int T>
+bool i8m_h100_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes,
+                          int n_out, int K, const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds,
+                          int n_mats, int max_rows, const int32_t* ids, const int32_t* from, const long long* at,
+                          float* Y, long long ldy, int32_t single_rows) {
+    if (n_mats > 65535) {
+        if (!bounds) return false;
+        for (int m0 = 0; m0 < n_mats; m0 += 65535) {
+            const int cnt = n_mats - m0 < 65535 ? n_mats - m0 : 65535;
+            if (!i8m_h100_launch_type<T>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K,
+                                         X, XD, XS, bounds + m0, cnt, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy, 0))
+                return false;
+        }
+        return true;
+    }
+    if (max_rows <= 16) {
+        const int gn = (n_out + 63) / 64;
+        return i8m_h100_launch<T, 1, 64, 256, 1, false>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds,
+                                                        n_mats, 1, gn, single_rows, ids, from, at, Y, ldy);
+    }
+    if (max_rows <= 32) {
+        const int gn = (n_out + 63) / 64;
+        return i8m_h100_launch<T, 2, 64, 256, 2, false>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds,
+                                                        n_mats, 1, gn, single_rows, ids, from, at, Y, ldy);
+    }
+    if (max_rows <= 64) {
+        const int gn = (n_out + 63) / 64;
+        return i8m_h100_launch<T, 4, 64, 256, 2, true>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds,
+                                                       n_mats, 1, gn, single_rows, ids, from, at, Y, ldy);
+    }
+    const long long ch8 = (max_rows + 127) / 128;
+    const long long gn128 = (n_out + 127) / 128;
+    const long long gn64 = (n_out + 63) / 64;
+    const long long blk128 = gn128 * (long long) n_mats * ch8;
+    const long long blk64 = gn64 * (long long) n_mats * ch8;
+    const long long w128 = (blk128 + 131) / 132;
+    const long long w64 = (blk64 + 131) / 132;
+    if (n_out >= 128 && blk128 >= 80 && w128 * 155 <= w64 * 100 &&
+        I8mH100Smem<T, 8, 128, true>::bytes <= card.shared) {
+        return i8m_h100_launch<T, 8, 128, 512, 2, true>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds,
+                                                        n_mats, (int) ch8, (int) gn128, single_rows, ids, from, at, Y, ldy);
+    }
+    if (blk64 >= 120 && I8mH100Smem<T, 8, 64, true>::bytes <= card.shared) {
+        constexpr int NT8_64 = (T == 2 || T == 20) ? 256 : 512;
+        return i8m_h100_launch<T, 8, 64, NT8_64, 2, true>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds,
+                                                          n_mats, (int) ch8, (int) gn64, single_rows, ids, from, at, Y, ldy);
+    }
+    const int ch4 = (max_rows + 63) / 64;
+    return i8m_h100_launch<T, 4, 64, 256, 2, true>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds,
+                                                   n_mats, ch4, (int) gn64, single_rows, ids, from, at, Y, ldy);
+}
+#endif
+
 template <int T, int NJ, int WR, bool RAW>
 bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
-                const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, const int32_t* ids,
-                const int32_t* from, const long long* at, float* Y, long long ldy) {
+                const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, int32_t single_rows,
+                const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
     constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW>::bytes;
     static bool attr[64];   // the attribute belongs to a card (see gemm_iq_f16_grouped)
     if (!attr[dev]) {
         (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
         attr[dev] = true;
     }
-    i8m_kernel<T, NJ, WR, RAW><<<grid, i8m_threads(T, NJ, WR), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                                       ids, from, at, Y, ldy);
+    i8m_kernel<T, NJ, WR, RAW><<<grid, i8m_threads(T, NJ, WR), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds,
+                                                                           bounds ? ch : (int) single_rows, ids, from, at, Y, ldy);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1359,13 +2150,27 @@ size_t i8m_tile_bytes(int nj, int wr, bool raw) {
 template <int T>
 bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
-                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
+                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
+                     int32_t single_rows = 0) {
+    static const bool raw_on = [] { const char* v = std::getenv("STRATA_I8M_RAW"); return v == nullptr || v[0] != '0'; }();
+#if !defined(__HIPCC__)
+    static const bool h100_on = [] { const char* v = std::getenv("STRATA_I8M_H100"); return v == nullptr || v[0] != '0'; }();
+    if constexpr (i8m_h100_type(T)) {
+        constexpr int kRb = i8m_raw_bytes(T);
+        constexpr size_t kAlign = (kRb % 16 == 0) ? 16 : (kRb % 8 == 0 ? 8 : 2);
+        if (h100_on && raw_on && card.arch >= 900 && K % 256 == 0 && (uintptr_t) W % 16 == 0 && (uintptr_t) X % 16 == 0 &&
+            row_bytes % kAlign == 0 && mat_bytes % kAlign == 0) {
+            if (i8m_h100_launch_type<T>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows,
+                                        ids, from, at, Y, ldy, single_rows))
+                return true;
+        }
+    }
+#endif
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
     const int wr = i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
     // many blocks a multiprocessor as without it (its shared memory took Qwen3.6's experts, 64 rows of activations, from
     // two blocks to one: 6% slower).  (The blocks a multiprocessor by shared memory, 1 KB of it the system's a block.)
-    static const bool raw_on = [] { const char* v = std::getenv("STRATA_I8M_RAW"); return v == nullptr || v[0] != '0'; }();
     const auto per_sm = [&](size_t b) { return card.shared_sm / (b + 1024); };
     // (Turing has no cp.async to copy it with, nor has HIP)
 #if defined(__HIPCC__)
@@ -1384,9 +2189,10 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     // depend on its launch, and the bounds are rows of the whole xq, so each run takes its matrices' bounds and places.
     if (gy > 65535) {
         const int per = (int) (65535 / ch);
+        if (per <= 0 || !bounds) return false;
         for (int m0 = 0; m0 < n_mats; m0 += per)
             if (!i8m_launch_type<T>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy))
+                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy, 0))
                 return false;
         return true;
     }
@@ -1394,9 +2200,9 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
 #define STRATA_I8M_GO(NJ_, WR_) \
     if (nj == NJ_ && wr == WR_) \
         return raw ? i8m_launch<T, NJ_, WR_, kRaw>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
-                                                                     bounds, (int) ch, ids, from, at, Y, ldy) \
-                   : i8m_launch<T, NJ_, WR_, false>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
-                                                    ids, from, at, Y, ldy);
+                                                   bounds, (int) ch, single_rows, ids, from, at, Y, ldy) \
+                   : i8m_launch<T, NJ_, WR_, false>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
+                                                    bounds, (int) ch, single_rows, ids, from, at, Y, ldy);
     STRATA_I8M_TILES(STRATA_I8M_GO)
 #undef STRATA_I8M_GO
     return false;

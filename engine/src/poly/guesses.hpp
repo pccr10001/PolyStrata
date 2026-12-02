@@ -40,11 +40,21 @@ struct Gate {
 
     bool ask() {
         ++rounds;
+#if defined(STRATA_POLY_H100)
+        // H100 + pinned HBM3 MTP draft block (~0.35 ms/call): drafting always beats t=1; never waste a t=1 probe
+        // (and its ~60 ms t=1 CUDA Graph capture) unless drafting actually stopped accepting tokens!
+        if (seen[1] < 256) return true;
+        if (seen[0] < 1) return false;
+        const double with = tokens[1] * ms[0], without = tokens[0] * ms[1];
+        pays = pays ? with >= 0.85 * without : with >= without;
+        return rounds % (!pays ? 4 : 512) == 0 ? !pays : pays;
+#else
         if (seen[1] < 24) return true;
         if (seen[0] < 2) return false;
         const double with = tokens[1] * ms[0], without = tokens[0] * ms[1];   // the two rates, over one divisor
         pays = pays ? with >= 0.90 * without : with >= without;
         return rounds % (!pays ? 4 : with > 1.05 * without ? 96 : 32) == 0 ? !pays : pays;
+#endif
     }
     void saw(bool asked, int n, double round_ms) {
         if (++seen[asked] <= 8 && asked) return;
@@ -58,7 +68,11 @@ class Guesses {
 public:
     static constexpr int kFresh = 32;             ///< the rounds for which a time is believed
     /// A token more, of a token alone, where it is not measured: the step of the policy's shape (draft_policy.cpp).
+#if defined(STRATA_POLY_H100)
+    static constexpr double kUnmeasured = 0.10;   ///< H100 pinned MTP + grouped verify has low marginal per-token cost
+#else
     static constexpr double kUnmeasured = 0.35;
+#endif
 
     Gate gate;
 
@@ -80,7 +94,12 @@ public:
     /// Whether the block is asked for a guess more, the window having n of them.
     bool wants(int n) {
         const int to = n + 2;   // the window's tokens with this guess
+#if defined(STRATA_POLY_H100)
+        // H100 (HBM3 + grouped MMVQ + Dual-Bus + optional --moe-budget) has much lower marginal per-token verify cost.
+        more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.02, 0.8) : kUnmeasured;
+#else
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.2, 0.8) : kUnmeasured;
+#endif
         // asking takes time too: not when a guess the block were sure of would not pay for it (with at_once, only
         // the first call runs the block; later guesses are already computed)
         const double ask = measured_ && fresh(asked_at_) && (!at_once_ || n == 0) ? ask_ms_ : 0.0;
