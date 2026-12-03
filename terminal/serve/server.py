@@ -6974,6 +6974,14 @@ class Service:
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
+                                if (self.reasoning_loop_recovery
+                                        and (self.reasoning_loop_recovery == "stop" or parser.state != "reasoning")
+                                        and len(raw_ids) >= 512 and (len(raw_ids) & 127) == 0):
+                                    _tail = raw_ids[-512:]
+                                    if any(_tail[p:] == _tail[:-p] for p in range(2, 97)):
+                                        repeat_coverage = 1.0
+                                        looped = True
+                                        break
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 evs = cut(parser.feed(piece))

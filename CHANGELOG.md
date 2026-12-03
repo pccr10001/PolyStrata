@@ -159,6 +159,12 @@
    - **宣告 `slot_cache=1`（`main.cpp`）並調高 `SOLO_AGAIN_MAX=64`（`server.py`）**：`main.cpp` 雖已實作 `from_slot()` 但 `INFO` 行漏印 `slot_cache=1`，導致 `server.py` 永遠不把剩餘單一請求切回 solo 8-token MTP；補上宣告並提高回切上限後，單人請求皆可自動回到滿速。
    - **`draft_rows_of()`（`engine.cpp`）**：將 `ev_hr_` 同步前移至寫入 `h_at_` 之前，消除 `--batch-mtp` 下的非同步 pinned buffer 競態。
 
+10. **修復長上下文跳針迴圈與防呆機制（`main.cpp`, `hibana_opt.cu`, `engine.cpp`, `server.py`）**
+    - **`main.cpp`**：於 `allow_relaxed` 加入 `&& !use.lookup`，禁止 `--relaxed-accept` 覆蓋主模型 argmax 而強迫接受 `repeats.propose` 的 n-gram 重複抄寫草稿。
+    - **`hibana_opt.cu`**：簡化 `route_budget_h100()` 預算啟用條件為 `(cold_cap > 0) && (slots != nullptr)`，讓單步（`rows == 1`）在 `--moe-guarantee >= 1` 下同樣套用預算路由。
+    - **`engine.cpp`**：將校準版 Dual-Bus CPU+GPU Prefill（`<= 4,096` tok）延伸至無損 Prefill（`pf_mask_want == false && moe_cold_cap > 0`），依 180 ms/層 PCIe 視窗動態分配 CPU 比例（`1K→25%`, `2K→21%`, `4K→11%`, `>4K→0%`）。
+    - **`server.py`**：在開啟 `reasoning_loop_recovery` 時，補上涵蓋 `reasoning` / `answering` / `tool_call` 全階段的 token 週期重複煞車（尾端 512 token 出現 `2..96` token 精確週期即安全中止，避免浪費 32K token）。
+
 ---
 
 ## 五、建置方式（Build Instructions）

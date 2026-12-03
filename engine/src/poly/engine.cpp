@@ -9882,8 +9882,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     int pp_cpu_pct = 0;
     if (pp_cpu_env >= 0) {
         pp_cpu_pct = (pp_cpu_max_tok == 0 || all <= pp_cpu_max_tok) ? pp_cpu_env : 0;
-    } else if (pf_mask_want && (pp_cpu_max_tok == 0 || all <= pp_cpu_max_tok)) {
-        const int p = (int) (100.0 / (100.0 + 0.33 * (double) all) * 100.0);
+    } else if ((pf_mask_want || opt_.moe_cold_cap > 0) && (pp_cpu_max_tok == 0 || all <= pp_cpu_max_tok)) {
+        const double pcie_ms = pf_mask_want ? 100.0 : 180.0;
+        const int p = (int) (pcie_ms / (pcie_ms + 0.33 * (double) all) * 100.0);
         pp_cpu_pct = (p >= 6) ? std::min(p, 25) : 0;
     }
     uint8_t* const stage_orig = stage_;

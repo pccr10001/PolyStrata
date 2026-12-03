@@ -2778,7 +2778,7 @@ void route_budget_h100(const float* logits, const float* bias, const void* const
         throw std::invalid_argument("route_budget_h100: rows must be in [1, 16]");
 
     const cudaStream_t s = cs(stream);
-    const bool budgeted = (cold_cap > 0) && (rows > 1 || guarantee == 0) && (slots != nullptr);
+    const bool budgeted = (cold_cap > 0) && (slots != nullptr);
     const int guar = std::clamp(guarantee, 0, n_used);
 
     if (!budgeted) {

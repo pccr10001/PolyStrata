@@ -623,7 +623,7 @@ struct Session {
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                const bool allow_relaxed = Sampler::greedy(s) && !follow && !reads_logits;
+                const bool allow_relaxed = Sampler::greedy(s) && !follow && !reads_logits && !use.lookup;
                 t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
                 while (right < use.t - 1) {
                     const bool exact_ok = (t == w[right + 1]);
